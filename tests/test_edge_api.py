@@ -16,7 +16,8 @@ PUBLIC = {("POST", "/api/auth/login"), ("GET", "/api/access-link/{token}"), ("PO
           ("GET", "/healthz"), ("GET", "/metrics"), ("POST", "/api/auth/logout"), ("GET", "/api/version")}
 # POST без изменений: предпросмотр конфигурации, nginx -t, проверки — доступны и наблюдателю
 READONLY_POST = {"/api/sites/preview", "/api/streams/preview", "/api/config/test", "/api/health/check",
-                 "/api/diagnostics/run", "/api/protection/test"}
+                 "/api/diagnostics/run", "/api/protection/test", "/api/firewall/simulate",
+                 "/api/fail2ban/jail-from-template"}
 SELF = {"/api/auth/logout", "/api/auth/password", "/api/auth/totp/setup", "/api/auth/totp/enable",
         "/api/auth/totp/disable", "/api/auth/tokens", "/api/auth/tokens/{tid}", "/api/auth/sessions/{sid}",
         "/api/auth/sessions", "/api/auth/preferences", "/api/ui/state", "/api/auth/me"}

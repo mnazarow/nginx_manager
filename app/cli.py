@@ -26,6 +26,12 @@
     nmctl settings restore ФАЙЛ [--sections sites,certificates] [--no-apply]   восстановить настройки
     nmctl settings remote s3://бакет/префикс/ --endpoint URL   копии настроек в хранилище
     nmctl settings restore s3://бакет/префикс/latest --endpoint URL   новый сервер — прямо из хранилища
+    nmctl firewall status             брандмауэр панели: движок, правила, таблицы в ядре, ожидание подтверждения
+    nmctl firewall off                аварийно снять правила брандмауэра панели (если потерян доступ к панели)
+    nmctl firewall apply | rollback   применить сохранённые правила без подтверждения | вернуть прежние
+    nmctl firewall show               правила панели в ядре (nft list)
+    nmctl fail2ban status             jail'ы, баны; nmctl fail2ban unban IP [--jail J]; nmctl fail2ban ban JAIL IP
+    nmctl ids status | update | start | stop | restart   IDS/IPS (Suricata): состояние, обновление правил, управление
     nmctl lists keygen -o ключ.txt    ключи подписи списков адресов (Ed25519): закрытый — в файл, открытый — на экран
     nmctl lists sign СПИСОК --key ключ.txt   подписать список адресов (рядом появится СПИСОК.sig)
     nmctl lists verify СПИСОК --pub ed25519:…   проверить подпись списка
@@ -481,6 +487,126 @@ def cmd_vulns(a) -> int:
     return 0
 
 
+def cmd_firewall(a) -> int:
+    from .core import App
+    app = App()
+    fw = app.firewall
+    if a.action == "off":
+        cfg = fw.settings()
+        cfg.enabled = False
+        app.db.kv_set("firewall_pending", None)
+        res = asyncio.run(fw.apply(cfg, "nmctl", confirm=False))
+        print(f"{C['ok']}✓{C['r']} {res.get('output') or 'правила панели сняты'}; включить снова — в панели (раздел "
+              f"«Брандмауэр») или nmctl firewall apply после правки")
+        return 0
+    if a.action == "apply":
+        res = asyncio.run(fw.apply(fw.settings(), "nmctl", confirm=False))
+        for w in res.get("warnings", []):
+            print(f"{C['warn']}!{C['r']} {w}")
+        print(f"{C['ok']}✓{C['r']} правила применены ({res['engine']})")
+        return 0
+    if a.action == "rollback":
+        pend = app.db.kv_get("firewall_pending")
+        if not pend:
+            raise ValueError("нечего откатывать: последнее применение подтверждено (снять правила — nmctl firewall off)")
+        fw.pending = pend
+        asyncio.run(fw.rollback("nmctl firewall rollback"))
+        print(f"{C['ok']}✓{C['r']} возвращены прежние правила")
+        return 0
+    if a.action == "show":
+        print(fw.ruleset_text() or "правил панели в ядре нет")
+        return 0
+    st = fw.status()
+    cfg = fw.settings()
+    mark = "ok" if st["enabled"] and st["guard_loaded"] else "warn" if st["enabled"] else "skip"
+    print(f"{C[mark]}{ICON[mark]}{C['r']} {C['b']}Брандмауэр панели{C['r']}: "
+          f"{'включён' if st['enabled'] else 'выключен'}, движок {st['engine']}, правил {st['rules_enabled']} из "
+          f"{st['rules']}, входящие по умолчанию — {cfg.default_in}")
+    print(f"  таблицы в ядре: nm_guard {'есть' if st['guard_loaded'] else 'нет'}, nginx_manager "
+          f"{'есть' if st['main_loaded'] else 'нет'}; SSH {st['ssh_ports']}, панель {st['panel_ports']}"
+          f"{' открыты всегда' if cfg.anti_lockout else ''}")
+    if st["pending"]:
+        print(f"  {C['warn']}ждёт подтверждения до {time.strftime('%H:%M:%S', time.localtime(st['pending']['deadline']))}"
+              f"{C['r']} (nmctl firewall rollback — вернуть прежние)")
+    for r in cfg.rules:
+        print(f"  {'+' if r.enabled else '-'} {r.action:<7} {r.proto:<8} {r.ports or '*':<16} "
+              f"{', '.join(r.sources + r.countries) or 'все':<24} {r.name}")
+    return 0
+
+
+def cmd_fail2ban(a) -> int:
+    from .core import App
+    app = App()
+    f2b = app.fail2ban
+    if a.action == "unban":
+        if not a.arg1:
+            raise ValueError("укажите адрес: nmctl fail2ban unban 203.0.113.5 [--jail sshd]")
+        print(f2b.unban(a.arg1, a.jail) or "готово")
+        return 0
+    if a.action == "ban":
+        if not (a.arg1 and a.arg2):
+            raise ValueError("укажите jail и адрес: nmctl fail2ban ban sshd 203.0.113.5")
+        print(f2b.ban(a.arg1, a.arg2) or "готово")
+        return 0
+    ov = f2b.overview(fresh=True)
+    if not ov["installed"]:
+        print(f"{C['skip']}-{C['r']} fail2ban не установлен")
+        return 1
+    mark = "ok" if ov["running"] else "fail"
+    print(f"{C[mark]}{ICON[mark]}{C['r']} {C['b']}fail2ban {ov['version']}{C['r']}: "
+          f"{'работает' if ov['running'] else 'не запущен'}, действие бана {ov['banaction']}, "
+          f"панель {'управляет' if ov['managed'] else 'не управляет'}")
+    for j in ov["jails"]:
+        if j.get("error"):
+            print(f"  {C['fail']}✗{C['r']} {j['name']}: {j['error']}")
+            continue
+        print(f"  {j['name']:<26} забанено {j['banned']:>4} (всего {j['banned_total']}), попыток {j['failed']:>4}"
+              f"{'  [панель]' if j.get('ours') else ''}")
+        if a.verbose and j.get("ips"):
+            print("    " + " ".join(j["ips"]))
+    return 0 if ov["running"] else 1
+
+
+def cmd_ids(a) -> int:
+    from .core import App
+    app = App()
+    ids = app.ids
+    cfg = ids.settings()
+    if a.action == "update":
+        st = asyncio.run(ids.update(force=True, user="nmctl"))
+        for k, v in st["sources"].items():
+            mark = "ok" if v.get("ok") else "fail"
+            print(f"{C[mark]}{ICON[mark]}{C['r']} {k:<32} {v.get('rules', '') or ('без изменений' if v.get('ok') else '')}"
+                  f" {v.get('error', '')}")
+        s = st["stats"]
+        print(f"Правил включено {s['enabled']} из {s['total']}, блокируют {s['drop']}"
+              + ("" if st["test_ok"] else f"\n{C['fail']}✗ Suricata не приняла правила:{C['r']}\n{st['test_errors']}"))
+        return 0 if st["test_ok"] else 1
+    if a.action in ("start", "stop", "restart"):
+        ok, out = ids.stop() if a.action == "stop" else (ids.restart(cfg) if a.action == "restart" else ids.start(cfg))
+        print(("готово" if ok else "ошибка") + (f": {out.strip()[-1500:]}" if out.strip() else ""))
+        return 0 if ok else 1
+    st = ids.status()
+    if not st["installed"]:
+        print(f"{C['skip']}-{C['r']} Suricata не установлена")
+        return 1
+    mark = "ok" if st["running"] else "fail" if st["enabled"] else "skip"
+    rs = st["ruleset"] or {}
+    up = st["update"] or {}
+    print(f"{C[mark]}{ICON[mark]}{C['r']} {C['b']}Suricata {st['version']}{C['r']}: "
+          f"{'работает' if st['running'] else 'не запущена'}, режим {st['mode'].upper()}, интерфейс {st['interface']}")
+    print(f"  правил включено {rs.get('enabled', 0)} из {rs.get('total', 0)}, блокируют {rs.get('drop', 0)}; обновлены "
+          + (time.strftime("%Y-%m-%d %H:%M", time.localtime(up["ts"])) if up.get("ts") else "ещё нет"))
+    for s in st["sources"]:
+        if s["enabled"]:
+            mark = "fail" if s.get("error") else "ok" if s.get("checked") else "skip"
+            print(f"  {C[mark]}{ICON[mark]}{C['r']} {s['name']:<40} {s.get('rules') or '':>6} {s.get('error') or ''}")
+    p = st["perf"] or {}
+    if p:
+        print(f"  пакетов {p.get('pkts', 0)}, потеряно {p.get('drop_pct', 0)}%, потоков {p.get('flows', 0)}")
+    return 0 if st["running"] or not st["enabled"] else 1
+
+
 def cmd_deps(a) -> int:
     """Пакеты и модули для функций панели: что есть, чего не хватает; --packages apt|dnf — список для установки."""
     from .services.deps import missing_packages, report
@@ -853,8 +979,18 @@ def main(argv=None) -> int:
     p.add_argument("--password-file", default="", help="файл с паролем копии (или переменная NM_BACKUP_PASSWORD)")
     p.add_argument("--sections", default="", help="разделы через запятую: " + ", ".join(
         ["sites", "streams", "certificates", "dns", "global", "panel", "protection", "alerts", "users", "bans",
-         "secrets"]))
+         "netsec", "secrets"]))
     p.add_argument("--no-apply", action="store_true", help="не применять конфигурацию nginx")
+    p = sub.add_parser("firewall", help="брандмауэр панели: состояние, аварийное снятие правил, откат")
+    p.add_argument("action", choices=["status", "off", "apply", "rollback", "show"])
+    p = sub.add_parser("fail2ban", help="fail2ban: jail'ы, баны")
+    p.add_argument("action", choices=["status", "unban", "ban"])
+    p.add_argument("arg1", nargs="?", default="", help="unban: адрес; ban: jail")
+    p.add_argument("arg2", nargs="?", default="", help="ban: адрес")
+    p.add_argument("--jail", default="", help="unban: только в этом jail")
+    p.add_argument("-v", "--verbose", action="store_true", help="status: адреса в бане")
+    p = sub.add_parser("ids", help="IDS/IPS (Suricata): состояние, обновление правил, запуск и остановка")
+    p.add_argument("action", choices=["status", "update", "start", "stop", "restart"])
     p = sub.add_parser("lists", help="подпись списков адресов по ссылке (Ed25519)")
     p.add_argument("action", choices=["keygen", "sign", "verify"])
     p.add_argument("file", nargs="?", default="", help="файл списка адресов")
@@ -879,7 +1015,8 @@ def main(argv=None) -> int:
            "import": cmd_import,
            "versions": cmd_versions, "rollback": cmd_rollback, "sites": cmd_sites, "vulns": cmd_vulns,
            "deps": cmd_deps, "os": cmd_os, "peers": cmd_peers, "transfer": cmd_transfer,
-           "settings": cmd_settings, "lists": cmd_lists}[a.cmd]
+           "settings": cmd_settings, "lists": cmd_lists, "firewall": cmd_firewall, "fail2ban": cmd_fail2ban,
+           "ids": cmd_ids}[a.cmd]
     from .nginx.manager import ApplyError
     try:
         return cmd(a)

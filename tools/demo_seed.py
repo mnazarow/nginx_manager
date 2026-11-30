@@ -13,6 +13,7 @@ import argparse
 import http.cookiejar
 import json
 import math
+import os
 import random
 import sqlite3
 import sys
@@ -257,6 +258,128 @@ def ipdeny_history(db, days: int, site: str = "5"):
     print(f"Отказы «Доступа по IP» (сайт {site}): {len(rows)} строк")
 
 
+def netsec_history(db_path: str, days: int, rules_db: str = ""):
+    """Брандмауэр, fail2ban, IDS/IPS: история для графиков и аналитики стенда (адреса из документационных и
+    известных «шумных» сетей, страны условные)."""
+    db = sqlite3.connect(db_path)
+    rnd = random.Random(11)
+    now = int(time.time()) // 60 * 60
+    start = now - days * 86400
+    actors = [("45.155.205.17", "NL"), ("185.220.101.44", "DE"), ("103.152.118.9", "IN"), ("91.240.118.172", "RU"),
+              ("80.82.77.139", "NL"), ("194.26.29.102", "RU"), ("218.92.0.112", "CN"), ("61.177.172.140", "CN"),
+              ("141.98.11.23", "LT"), ("162.142.125.9", "US"), ("167.94.138.44", "US"), ("5.188.206.14", "RU"),
+              ("43.156.30.7", "SG"), ("179.43.180.106", "CH"), ("2a03:b0c0:3:d0::1b2:7001", "DE"), ("36.110.228.254", "CN"),
+              ("193.32.162.73", "NL"), ("118.193.40.11", "HK"), ("92.63.197.153", "RU"), ("212.70.149.150", "BG")]
+    ports = [22, 23, 25, 445, 3389, 1433, 3306, 5432, 6379, 8080, 8443, 9200, 27017, 5900, 2375, 11211, 21, 110, 139, 5060]
+    tags = ["policy", "policy", "policy", "honey", "honeyhit", "ban", "syn", "invalid", "geo", "feeds"]
+    cfg = json.loads((db.execute("SELECT value FROM kv WHERE key='firewall_settings'").fetchone() or ["{}"])[0] or "{}")
+    rule_ids = [r["id"] for r in cfg.get("rules", [])][:6]
+    drops, counters = {}, {}
+    for t in range(start, now - 60, 60):
+        lt = time.localtime(t)
+        wave = 1.0 + 0.6 * math.sin(lt.tm_hour / 24 * 2 * math.pi + 1.3) + (0.8 if lt.tm_wday in (1, 3) else 0)
+        for _ in range(int(rnd.random() * 3 * wave)):
+            ip, cc = rnd.choice(actors)
+            tag = rnd.choice(tags)
+            key = (t, tag, ip, rnd.choice(ports) if tag != "invalid" else 0, "TCP" if rnd.random() < .9 else "UDP")
+            drops[key] = (drops.get(key, (0, cc))[0] + rnd.randint(1, 6), cc)
+        for c, base in (("g:ban", 40), ("g:honey", 6), ("g:honeyhit", 12), ("g:syn", 3), ("g:invalid", 9),
+                        ("g:flags", 2), ("g:conn", 1), ("m:policy", 70), ("m:antilock", 25), ("m:essential", 4)):
+            counters[(t, c)] = (int(base * wave * rnd.uniform(.3, 1.4)), 0)
+        for i, rid in enumerate(rule_ids):
+            counters[(t, f"m:r_{rid}")] = (int((900 if i < 2 else 40) * wave * rnd.uniform(.5, 1.3)), 0)
+    for (t, k), (pk, _) in list(counters.items()):
+        counters[(t, k)] = (pk, pk * rnd.randint(60, 900))
+    # массовое сканирование позавчера
+    burst = now - 2 * 86400 + 3 * 3600
+    for i, port in enumerate(range(1, 1024, 3)):
+        drops[(burst + (i // 60) * 60, "policy", "162.142.125.9", port, "TCP")] = (1, "US")
+    with db:
+        db.executemany("INSERT OR REPLACE INTO fw_drop_minute(ts, tag, src, dport, proto, country, n) VALUES(?,?,?,?,?,?,?)",
+                       [(*k, v[1], v[0]) for k, v in drops.items()])
+        db.executemany("INSERT OR REPLACE INTO fw_minute(ts, counter, packets, bytes) VALUES(?,?,?,?)",
+                       [(*k, *v) for k, v in counters.items()])
+    print(f"Брандмауэр: {len(drops)} строк журнала, {len(counters)} отсчётов счётчиков")
+    # fail2ban
+    jails = {"sshd": .55, "nginx-manager-auth": .12, "nginx-manager-404": .2, "nginx-manager-attacks": .08, "recidive": .05}
+    bans, seen = [], {}
+    for t in range(start, now - 300, 300):
+        for jail, share in jails.items():
+            if rnd.random() < share * .5:
+                ip, cc = rnd.choice(actors)
+                n = seen.get((jail, ip), 0) + 1
+                seen[(jail, ip)] = n
+                bt = -1 if jail == "recidive" else min(604800, 3600 * 2 ** (n - 1))
+                matches = [f"{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(t - k * 7))} "
+                           + ("sshd[1234]: Failed password for root from " + ip + " port 51022 ssh2" if jail == "sshd"
+                              else f"auth ip={ip}" if jail == "nginx-manager-auth" else f"attack ip={ip} site=1 rule=sqli")
+                           for k in range(5)]
+                bans.append((jail, ip, t + rnd.randint(0, 299), bt, n, cc, rnd.randint(3, 12), json.dumps(matches)))
+    status = []
+    tot = {j: 0 for j in jails}
+    for t in range(start, now, 600):
+        for j in jails:
+            tot[j] += rnd.randint(0, 30 if j == "sshd" else 6)
+            status.append((t, j, rnd.randint(0, 8), tot[j], rnd.randint(0, 6 if j == "sshd" else 2), 0))
+    with db:
+        db.executemany("INSERT OR IGNORE INTO f2b_bans(jail, ip, ts, bantime, bancount, country, failures, matches) "
+                       "VALUES(?,?,?,?,?,?,?,?)", bans)
+        db.executemany("INSERT OR REPLACE INTO f2b_status(ts, jail, failed, failed_total, banned, banned_total) "
+                       "VALUES(?,?,?,?,?,?)", status)
+    print(f"Fail2ban: {len(bans)} банов")
+    # IDS/IPS
+    sigs = []
+    if rules_db and os.path.exists(rules_db):
+        r = sqlite3.connect(rules_db)
+        sigs = r.execute("SELECT sid, msg, severity, category FROM rules WHERE enabled=1 AND source!='suricata/events' "
+                         "ORDER BY sid").fetchall()
+    if not sigs:
+        print("IDS/IPS: правила не загружены — пропуск")
+        return
+    hot = rnd.sample(sigs, min(40, len(sigs)))
+    weights = [1 / (i + 1) ** .9 for i in range(len(hot))]
+    hosts = ["shop.example.com", "api.example.com", "blog.example.com", "docs.example.com"]
+    uris = ["/wp-login.php", "/.env", "/?id=1%20UNION%20SELECT", "/cgi-bin/luci", "/admin", "/vendor/phpunit/eval-stdin.php",
+            "/.git/config", "/api/v1/users?q=${jndi:ldap://x}", "/index.php?s=/index/think", "/boaform/admin/formLogin"]
+    alerts, minute, srcm = [], {}, {}
+    for t in range(start, now - 60, 60):
+        lt = time.localtime(t)
+        wave = 1.0 + 0.7 * math.sin(lt.tm_hour / 24 * 2 * math.pi + 2.1)
+        for _ in range(int(rnd.random() * 2.2 * wave)):
+            sid, msg, sev, cat = rnd.choices(hot, weights)[0]
+            ip, cc = rnd.choice(actors)
+            act = "blocked" if sev == 1 and rnd.random() < .7 else "allowed"
+            ts = t + rnd.randint(0, 59)
+            port = rnd.choice([80, 443, 443, 22, 8080])
+            alerts.append((ts, sid, 1, 3, msg, cat, sev, act, "TCP", ip, rnd.randint(30000, 65000), "192.0.2.2", port,
+                           "http" if port in (80, 8080) else "tls" if port == 443 else "ssh", cc,
+                           rnd.choice(hosts) if port != 22 else "", rnd.choice(uris) if port in (80, 8080) else "",
+                           json.dumps({"mitre": rnd.choice(["Initial_Access", "Discovery", "Execution", "Credential_Access",
+                                                            "Command_And_Control", "Reconnaissance"])})))
+            k = (t, sid, act)
+            minute[k] = (minute.get(k, (0,))[0] + 1, sev, cat)
+            k2 = (t, ip)
+            srcm[k2] = (srcm.get(k2, (0,))[0] + 1, sev, cc)
+    perf = []
+    for t in range(start, now - 60, 60):
+        lt = time.localtime(t)
+        wave = 1.0 + 0.6 * math.sin((lt.tm_hour - 6) / 24 * 2 * math.pi)
+        pk = int(52000 * wave * rnd.uniform(.85, 1.15))
+        perf.append((t, pk, int(pk * (0.002 if rnd.random() < .97 else .03)), pk * 780, 0, int(pk / 18), 0, 0,
+                     185_000_000, 0))
+    with db:
+        db.executemany("INSERT INTO ids_alerts(ts, sid, gid, rev, msg, category, severity, action, proto, src_ip, src_port, "
+                       "dst_ip, dst_port, app_proto, country, host, url, extra) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                       alerts)
+        db.executemany("INSERT OR REPLACE INTO ids_minute(ts, sid, action, n, severity, category) VALUES(?,?,?,?,?,?)",
+                       [(*k, *v) for k, v in minute.items()])
+        db.executemany("INSERT OR REPLACE INTO ids_src_minute(ts, ip, n, severity, country) VALUES(?,?,?,?,?)",
+                       [(*k, *v) for k, v in srcm.items()])
+        db.executemany("INSERT OR REPLACE INTO ids_perf(ts, pkts, kdrops, bytes, alerts, flows, invalid, blocked, memuse, "
+                       "uptime) VALUES(?,?,?,?,?,?,?,?,?,?)", perf)
+    print(f"IDS/IPS: {len(alerts)} срабатываний")
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", default=API)
@@ -264,7 +387,11 @@ if __name__ == "__main__":
     ap.add_argument("--password", required=True)
     ap.add_argument("--history-days", type=int, default=0)
     ap.add_argument("--db", default="/var/lib/nginx-manager/nginx-manager.db")
+    ap.add_argument("--netsec-days", type=int, default=0, help="только история брандмауэра, fail2ban и IDS/IPS")
     a = ap.parse_args()
+    if a.netsec_days:
+        netsec_history(a.db, a.netsec_days, os.path.join(os.path.dirname(a.db), "ids", "rules.db"))
+        sys.exit(0)
     seed(Client(a.url, a.user, a.password))
     if a.history_days:
         history(a.db, a.history_days)

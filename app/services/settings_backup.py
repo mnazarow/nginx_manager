@@ -46,6 +46,7 @@ SECTIONS: Dict[str, str] = {
     "alerts": "Оповещения: правила, каналы, тишина",
     "users": "Пользователи, 2FA и API-токены",
     "bans": "Ручные блокировки IP",
+    "netsec": "Брандмауэр, fail2ban и IDS/IPS (правила, jail, источники и выбор правил)",
     "secrets": "Ключи проверки браузера и кнопок Telegram",
 }
 # таблицы разделов (строки копируются по общим столбцам — так копия старой версии восстанавливается в новой)
@@ -59,7 +60,8 @@ TABLES: Dict[str, List[Tuple[str, str]]] = {
     "bans": [("bans", "WHERE source='manual' AND (expires_at IS NULL OR expires_at > strftime('%s','now'))")],
 }
 KV: Dict[str, List[str]] = {"global": ["global_settings"], "panel": ["panel_settings"],
-                            "protection": ["protection_settings"], "secrets": ["challenge_secret", "tg_actions_secret"]}
+                            "protection": ["protection_settings"], "secrets": ["challenge_secret", "tg_actions_secret"],
+                            "netsec": ["firewall_settings", "fail2ban_settings", "ids_settings"]}
 NGINX_SECTIONS = {"sites", "streams", "certificates", "global", "protection", "panel", "bans"}
 
 
@@ -341,8 +343,10 @@ def _validate(data: Dict[str, Any], sections: List[str]) -> None:
             for u in users:
                 if not str(u.get("password_hash") or "").startswith("scrypt$"):
                     raise ValueError(f"Неверная запись пользователя в копии: {u.get('username')!r}")
+        from ..netsec.models import Fail2banSettings, FirewallSettings, IdsSettings
         for key, model in (("global_settings", GlobalSettings), ("panel_settings", PanelSettings),
-                           ("protection_settings", ProtectionSettings)):
+                           ("protection_settings", ProtectionSettings), ("firewall_settings", FirewallSettings),
+                           ("fail2ban_settings", Fail2banSettings), ("ids_settings", IdsSettings)):
             if sec in KV and key in KV[sec] and key in part:
                 model.model_validate(part[key])
 
@@ -665,6 +669,11 @@ def _after(app, sections: List[str], notes: List[str]) -> None:
         app.certs.refresh_all()
     if "bans" in sections or "panel" in sections:
         app.bans.dirty = True
+    on = [(app.db.kv_get(k, {}) or {}).get(f) for k, f in (("firewall_settings", "enabled"),
+                                                            ("fail2ban_settings", "managed"), ("ids_settings", "enabled"))]
+    if "netsec" in sections and any(on):  # сетевые правила не применяются сами: ошибка в копии могла бы закрыть доступ
+        notes.append("Брандмауэр, fail2ban и IDS/IPS: настройки восстановлены, но не применены — откройте эти "
+                     "разделы, проверьте и нажмите «Применить»")
     app.touch()
     try:
         app.refresh_runtime_maps()

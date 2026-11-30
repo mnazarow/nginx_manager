@@ -84,9 +84,12 @@ DOC_PAGES = {
     "alert_channel": "11-alerts.md", "panel": "13-panel-settings.md", "dns_account": "07-certificates.md",
     "protection": "19-protection.md", "custom_rule": "19-protection.md", "threat_feed": "19-protection.md",
     "rate_rule": "19-protection.md", "verified_bot": "19-protection.md",
+    "firewall": "20-firewall.md", "firewall_rule": "20-firewall.md", "fail2ban": "21-fail2ban.md",
+    "fail2ban_jail": "21-fail2ban.md", "ids": "22-ids.md", "ids_source": "22-ids.md", "ids_suppress": "22-ids.md",
 }
 # Элементы списков, у которых в справочнике свой раздел (остальные описаны таблицей внутри поля-списка)
-ITEM_KINDS = {"Location": "location", "Backend": "backend"}
+ITEM_KINDS = {"Location": "location", "Backend": "backend", "FirewallRule": "firewall_rule",
+              "Fail2banJail": "fail2ban_jail", "IdsSource": "ids_source", "IdsSuppress": "ids_suppress"}
 
 
 def anchor(kind: str, path: str) -> str:

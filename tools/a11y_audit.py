@@ -47,6 +47,10 @@ async def theme_run(browser, a, axe, theme, out):
     await page.wait_for_selector(".sidebar", timeout=15000)
     for name, hash_, wait in PAGES:
         await page.goto(f"{a.url}/{hash_}")
+        try:  # страница с медленным запросом (состояние fail2ban, Suricata) — дождаться заголовка
+            await page.wait_for_selector(".page-head h1", timeout=10000)
+        except Exception:  # noqa: BLE001 — страницы без заголовка тоже проверяются
+            pass
         await page.wait_for_timeout(min(wait, 2500))
         await check(page, axe, f"{theme}: {name}", out)
         print(f"{theme}: {name}", flush=True)
@@ -80,6 +84,26 @@ async def theme_run(browser, a, axe, theme, out):
              ".modal .facts", "карточка правила"),
             ("#/protection?tab=vulns", ".card:has-text('Чаще всего пытаются эксплуатировать') table.t tbody tr a",
              ".modal .facts", "карточка уязвимости")):
+        await page.goto(f"{a.url}/{hash_}")
+        await page.wait_for_timeout(2500)
+        btn = page.locator(sel).first
+        if not await btn.count():
+            continue
+        await btn.click()
+        try:
+            await page.wait_for_selector(ready, timeout=15000)
+            await page.wait_for_timeout(800)
+            await check(page, axe, f"{theme}: окно «{title}»", out)
+        finally:
+            await page.keyboard.press("Escape")
+    # окна разделов «Брандмауэр», «Fail2ban», «IDS/IPS»
+    for hash_, sel, ready, title in (
+            ("#/firewall?tab=rules", ".fw-rule button[title='Изменить']", ".modal .field", "правило брандмауэра"),
+            ("#/firewall?tab=rules", "button:has-text('Сохранить и применить')", ".modal details", "применение правил"),
+            ("#/ids?tab=analytics", ".hbars a.mono", ".modal .facts", "карточка адреса"),
+            ("#/ids?tab=alerts", "table.t tbody tr td:nth-child(3) a", ".modal .facts", "срабатывание IDS"),
+            ("#/ids?tab=rules", "table.t tbody tr td:nth-child(2) a", ".modal .rule-raw", "правило IDS"),
+            ("#/fail2ban?tab=jails", "table.t tbody tr button[title='Изменить']", ".modal .field", "jail fail2ban")):
         await page.goto(f"{a.url}/{hash_}")
         await page.wait_for_timeout(2500)
         btn = page.locator(sel).first

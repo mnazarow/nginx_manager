@@ -1491,6 +1491,10 @@ class ProtectionService:
         if rows:
             self.db.executemany("INSERT INTO attack_log(ts,site,ip,country,kind,rule,action,method,uri,ua,status,rid,"
                                 "host,test) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+            from ..netsec.fail2ban import seclog_many
+            # для jail «Сайты: повторные атаки» (fail2ban банит на уровне сети, по всем портам)
+            seclog_many([("attack", r[2], {"site": r[1], "rule": r[5], "type": r[4]}) for r in rows
+                         if r[6] in ("blocked", "banned") and not r[13]])
         if counts:
             self.db.executemany("INSERT INTO attack_minute(ts,site,kind,rule,action,n) VALUES(?,?,?,?,?,?) "
                                 "ON CONFLICT(ts,site,kind,rule,action) DO UPDATE SET n=n+excluded.n",

@@ -181,7 +181,7 @@ const PAGE_HELP = {
   '/requests': ['09-monitoring.md', 'Журнал запросов'], '/errors': ['09-monitoring.md', 'Журнал ошибок nginx'],
   '/backends': ['09-monitoring.md', 'Бэкенды'], '/system': ['09-monitoring.md', 'Сервер'],
   '/sites': ['05-sites.md', ''], '/streams': ['06-streams.md', ''], '/certs': ['07-certificates.md', ''],
-  '/bans': ['17-bans.md', ''], '/protection': ['19-protection.md', ''], '/global': ['08-global-settings.md', 'Справочник параметров'],
+  '/bans': ['17-bans.md', ''], '/protection': ['19-protection.md', ''], '/firewall': ['20-firewall.md', ''], '/fail2ban': ['21-fail2ban.md', ''], '/ids': ['22-ids.md', ''], '/global': ['08-global-settings.md', 'Справочник параметров'],
   '/versions': ['15-backup-versions.md', 'Версии конфигурации'], '/diagnostics': ['10-diagnostics.md', ''],
   '/alerts': ['11-alerts.md', ''], '/events': ['10-diagnostics.md', 'Автоматическое восстановление'],
   '/users': ['12-security.md', 'Пользователи и роли'], '/audit': ['12-security.md', 'Аудит'],

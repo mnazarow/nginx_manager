@@ -564,3 +564,36 @@ table.t tr.total td { background: var(--surface-2); }
 .lf-row { display: flex; gap: 8px; align-items: center; padding: 5px 0; border-bottom: 1px solid var(--line); min-width: 0; }
 .lf-row:last-child { border-bottom: 0; }
 .lf-uri { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 1; }
+
+/* ---- Сетевая защита: брандмауэр, fail2ban, IDS/IPS ---- */
+.portmap { display: grid; grid-template-columns: repeat(auto-fill, minmax(168px, 1fr)); gap: 8px; }
+.port-tile { display: block; text-align: left; border: 1px solid var(--line-2); border-left: 4px solid var(--line-2); border-radius: 8px;
+  padding: 8px 10px; background: var(--surface); color: var(--ink); cursor: pointer; font: inherit; min-width: 0; }
+.port-tile:hover, .port-tile:focus-visible { border-color: var(--ink); }
+.port-tile .pn { font-weight: 600; font-variant-numeric: tabular-nums; }
+.port-tile.v-accept { border-left-color: var(--good); }
+.port-tile.v-drop, .port-tile.v-reject { border-left-color: var(--critical); }
+.port-tile.v-unmanaged, .port-tile.v-external { border-left-color: var(--warning); }
+.fw-rules { display: grid; gap: 6px; }
+.fw-rule { display: grid; grid-template-columns: 64px 44px minmax(0, 1fr) 130px auto; gap: 10px; align-items: center;
+  border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; background: var(--surface); }
+.fw-rule.off { background: var(--surface-2); border-style: dashed; }
+.fw-rule.off .fw-body b { color: var(--muted); text-decoration: line-through; }
+.fw-rule.policy { margin-top: 6px; background: var(--surface-2); border-style: dashed; }
+.fw-order { display: flex; align-items: center; gap: 2px; }
+.fw-order .btn { padding: 0 6px; min-width: 0; height: 24px; }
+.fw-hits { display: grid; gap: 2px; justify-items: end; }
+@media (max-width: 900px) { .fw-rule { grid-template-columns: 56px 44px minmax(0, 1fr); } .fw-hits { display: none; } .fw-rule > .row:last-child { grid-column: 1 / -1; justify-content: flex-end; } }
+.jail-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 12px; }
+.jail-card { border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; background: var(--surface); display: grid; gap: 8px; }
+.jail-card.off { background: var(--surface-2); border-style: dashed; }
+.jail-card .nums { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+.jail-card .nums div { background: var(--surface-2); border-radius: 6px; padding: 6px 8px; }
+.jail-card .nums b { display: block; font-size: 18px; font-variant-numeric: tabular-nums; }
+.tpl-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 10px; }
+.tpl-card { border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; display: grid; gap: 6px; align-content: start; background: var(--surface); }
+.tpl-card.na { background: var(--surface-2); border-style: dashed; }
+.src-card { border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; display: grid; gap: 6px; background: var(--surface); }
+.sev-1 { color: var(--critical-ink); } .sev-2 { color: var(--warning-ink); }
+.rule-raw { white-space: pre-wrap; word-break: break-all; font-family: var(--mono); font-size: 12px; background: var(--surface-2); border-radius: 6px; padding: 8px 10px; }
+.tpl-card > .badge, .src-card .badge { justify-self: start; }

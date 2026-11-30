@@ -158,7 +158,8 @@ def test_telegram_actions(app):
         # подпись: IPv6 с двоеточиями, подделка не проходит, длина в пределах 64 байт
         data6 = TG.callback_data(key, "b", "2001:db8:1234:5678:9abc:def0:1234:5678")
         assert len(data6) <= 64 and TG.parse_callback(key, data6) == ("b", "2001:db8:1234:5678:9abc:def0:1234:5678")
-        assert TG.parse_callback(key, TG.callback_data(key, "b", "203.0.113.5")[:-1] + "0") is None
+        good = TG.callback_data(key, "b", "203.0.113.5")
+        assert TG.parse_callback(key, good[:-1] + ("0" if good[-1] != "0" else "1")) is None  # подпись испорчена
         assert TG.parse_callback(b"other", TG.callback_data(key, "b", "203.0.113.5")) is None
         # уведомление об автоблокировке: кнопки «Разблокировать» и «Пожаловаться»
         ip, acts = TG.actions_for("bans", "Автоблокировка 203.0.113.5 на 1 ч: x", {"ip": "203.0.113.5"})

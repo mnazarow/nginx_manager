@@ -51,6 +51,10 @@ RULE_TITLES = {
     "waf": "Атаки (фильтр запросов)",
     "honeypot": "Ловушка для сканеров",
     "manual": "Вручную",
+    "portscan": "Сканирование портов (брандмауэр)",
+    "honeyport": "Порт-ловушка (брандмауэр)",
+    "ids": "IDS/IPS (Suricata)",
+    "fail2ban": "Fail2ban",
 }
 
 ALWAYS_TRUSTED = ["127.0.0.0/8", "::1/128"]
@@ -401,6 +405,9 @@ class BanService:
             if ok:
                 self.last_error = ""
                 self.last_sync_ok = time.time()
+                fw = getattr(self.app, "firewall", None)
+                if fw is not None:
+                    fw.bans_changed()
             else:
                 self.last_error = out[-1000:]
                 self.dirty = True

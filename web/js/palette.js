@@ -31,6 +31,11 @@ function staticItems() {
   A('Доступность сайтов (SLA)', 'chart', () => { location.hash = '#/analytics?view=sla'; }, 'viewer', 'sla uptime аптайм бюджет ошибок');
   A('Нагрузка по дням недели и часам', 'chart', () => { location.hash = '#/analytics?view=heatmap'; }, 'viewer', 'тепловая карта heatmap пик часы');
   A('Доступ по странам (GeoIP)', 'shield', () => { location.hash = '#/bans?tab=countries'; }, 'viewer', 'страны гео geoip geo блокировка страны');
+  A('Открыть порт в брандмауэре', 'wall', () => { location.hash = '#/firewall?tab=overview'; }, 'admin', 'firewall порт открыть закрыть nftables ufw');
+  A('Проверить, пройдёт ли соединение', 'wall', () => { location.hash = '#/firewall?tab=check'; }, 'viewer', 'firewall simulate порт');
+  A('Снять бан fail2ban', 'jail', () => { location.hash = '#/fail2ban?tab=banned'; }, 'operator', 'fail2ban unban разбан');
+  A('Обновить правила IDS/IPS', 'radar', () => { location.hash = '#/ids?tab=sources'; }, 'operator', 'suricata ids ips правила сигнатуры обновление');
+  A('Срабатывания IDS/IPS', 'radar', () => { location.hash = '#/ids?tab=alerts'; }, 'viewer', 'suricata alerts атаки сигнатуры');
   A('Тишина оповещений', 'bell', () => import('./pages/alerts.js').then(m => m.silenceDialog()), 'operator', 'mute плановые работы');
   A('Выпустить сертификат', 'cert', () => { location.hash = '#/certs'; }, 'operator', "let's encrypt ssl https");
   A('Справка по этой странице', 'book', () => openPageHelp(ctx.route, ctx.params), 'viewer', 'помощь f1 help');

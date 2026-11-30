@@ -13,6 +13,7 @@ sys.path.insert(0, str(ROOT))
 
 from app.schema import describe  # noqa: E402
 from app import models as M  # noqa: E402
+from app.netsec import models as NS  # noqa: E402
 from app.stats.parsing import ERROR_CATEGORIES  # noqa: E402
 
 TYPE_RU = {"bool": "переключатель (да/нет)", "int": "целое число", "float": "число", "str": "строка",
@@ -292,7 +293,8 @@ API_GROUPS = [
     ("/api/protection", "Защита от атак"), ("/api/stats", "Статистика"), ("/api/metrics", "Статистика"), ("/api/requests", "Журналы"), ("/api/errors", "Журналы"),
     ("/api/health", "Бэкенды"), ("/api/diagnostics", "Диагностика"), ("/api/collector", "Диагностика"),
     ("/api/insights", "Анализ и отчёты"), ("/api/reports", "Анализ и отчёты"),
-    ("/api/bans", "Блокировки и доступ по странам"), ("/api/geo", "Блокировки и доступ по странам"),
+    ("/api/firewall", "Брандмауэр"), ("/api/fail2ban", "Fail2ban"), ("/api/ids", "IDS/IPS"),
+    ("/api/netsec", "Брандмауэр"), ("/api/bans", "Блокировки и доступ по странам"), ("/api/geo", "Блокировки и доступ по странам"),
     ("/api/geoip", "Блокировки и доступ по странам"), ("/api/sync", "Несколько серверов"),
     ("/api/peers", "Несколько серверов"), ("/api/trusted", "Блокировки и доступ по странам"),
     ("/api/ip-lists", "Сайты"),
@@ -438,6 +440,40 @@ def attack_tools():
     return "\n".join(out)
 
 
+def port_presets():
+    out = ["| Готовое правило | Порты |", "|---|---|"]
+    out += [f"| {k} | {v} |" for k, v in NS.PORT_PRESETS.items()]
+    return "\n".join(out)
+
+
+def f2b_templates():
+    from app.netsec import fail2ban as F2
+    out = ["| Jail | Назначение | Фильтр | Порты | Попыток → бан | Журнал |", "|---|---|---|---|---|---|"]
+    for t in F2.TEMPLATES:
+        logs = ", ".join(x.replace("@security", "журнал безопасности панели").replace("@access", "журнал доступа nginx")
+                         for x in t.get("logs", [])) or ("journald" if t.get("journalmatch") else "—")
+        rec = " (рекомендуется)" if t.get("rec") else ""
+        out.append(f"| `{t['name']}`{rec} | {t['title']}: {t.get('description', '')} | `{t['filter']}` | "
+                   f"{t.get('port') or 'все'} | {t.get('maxretry', 5)} за {t.get('findtime', 600)} с → "
+                   f"{t.get('bantime', 3600)} с | {logs} |")
+    return "\n".join(out)
+
+
+def f2b_filters():
+    from app.netsec import fail2ban as F2
+    out = ["| Фильтр | Что ловит | Журнал |", "|---|---|---|"]
+    for name, f in F2.FILTERS.items():
+        out.append(f"| `{name}` | {f['title']} | {'журнал безопасности панели' if f['log'] == 'security' else 'журнал доступа nginx (JSON)'} |")
+    return "\n".join(out)
+
+
+def ids_sources():
+    out = ["| Источник | Что содержит | Лицензия | По умолчанию |", "|---|---|---|---|"]
+    for s in NS.DEFAULT_SOURCES:
+        out.append(f"| **{s.name}** (`{s.id}`) | {s.description} | {s.license or '—'} | {'включён' if s.enabled else 'выключен'} |")
+    return "\n".join(out)
+
+
 BLOCKS = {
     "site": site_reference,
     "location": lambda: plain(M.Location, 4, "location"),
@@ -468,6 +504,17 @@ BLOCKS = {
     "insight_metrics": insight_metrics,
     "insight_scenarios": insight_scenarios,
     "api": api_reference,
+    "firewall": lambda: tabbed(NS.FirewallSettings, NS.FIREWALL_TABS, "firewall"),
+    "firewall_rule": lambda: plain(NS.FirewallRule, 3, "firewall_rule"),
+    "port_presets": port_presets,
+    "fail2ban": lambda: tabbed(NS.Fail2banSettings, NS.F2B_TABS, "fail2ban"),
+    "fail2ban_jail": lambda: plain(NS.Fail2banJail, 3, "fail2ban_jail"),
+    "f2b_templates": f2b_templates,
+    "f2b_filters": f2b_filters,
+    "ids": lambda: tabbed(NS.IdsSettings, NS.IDS_TABS, "ids"),
+    "ids_source": lambda: plain(NS.IdsSource, 3, "ids_source"),
+    "ids_suppress": lambda: plain(NS.IdsSuppress, 3, "ids_suppress"),
+    "ids_sources": ids_sources,
 }
 
 

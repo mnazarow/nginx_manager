@@ -142,6 +142,30 @@ def _country(rec: Any) -> str:
     return (c.get("iso_code") or "") if isinstance(c, dict) else ""
 
 
+def networks(mmdb_path: str, countries: Iterable[str]) -> Dict[str, Tuple[List[Any], List[Any]]]:
+    """Сети выбранных стран из базы: {страна: (сети IPv4, сети IPv6)}, сжатые (для наборов брандмауэра)."""
+    want = sorted({c for c in countries if c in COUNTRY_SET})
+    v4: Dict[str, List[Any]] = {c: [] for c in want}
+    v6: Dict[str, List[Any]] = {c: [] for c in want}
+    if want:
+        r = iterable_reader(mmdb_path)
+        try:
+            for net, rec in r:
+                cc = _country(rec)
+                if cc not in v4:
+                    continue
+                if net.version == 6:
+                    if any(net.subnet_of(a) for a in _ALIASES):
+                        continue
+                    if net.subnet_of(_V4_COMPAT):
+                        net = ipaddress.ip_network((int(net.network_address), max(0, net.prefixlen - 96)))
+                (v4 if net.version == 4 else v6)[cc].append(net)
+        finally:
+            r.close()
+    return {cc: (list(ipaddress.collapse_addresses(v4[cc])), list(ipaddress.collapse_addresses(v6[cc])))
+            for cc in want}
+
+
 def build(mmdb_path: str, countries: Iterable[str]) -> Tuple[str, Dict[str, Any]]:
     """Текст файла geo для выбранных стран и статистика (сети по странам, время сборки)."""
     want = sorted({c for c in countries if c in COUNTRY_SET})

@@ -45,6 +45,7 @@ log "=== uninstall $(date -Is) ==="
 detect_os
 printf '\n%sУдаление Nginx Manager %s%s\n' "$C_B" "$(installed_version)" "$C_0"
 printf '  • сервис, nmctl, юнит systemd, logrotate — будут удалены\n'
+printf '  • правила брандмауэра панели, её jail в fail2ban и настройки Suricata — будут сняты\n'
 if [ "$KEEP_NGINX" = 1 ]; then printf '  • nginx продолжит работать с текущими сайтами (конфигурация будет «заморожена»)\n'
 else printf '  • nginx.conf будет восстановлен из %s.nm-orig (сайты панели перестанут обслуживаться)\n' "$NGINX_CONF"; fi
 [ "$PURGE" = 1 ] && printf '  • %sданные панели будут удалены безвозвратно%s\n' "$C_RED" "$C_0" || printf '  • данные сохранятся в %s\n' "$DATA_DIR"
@@ -76,6 +77,35 @@ if has_systemd; then
   systemctl daemon-reload
 fi
 ok "сервис удалён"
+
+step "Брандмауэр, fail2ban, IDS/IPS"
+if command -v nft >/dev/null 2>&1; then
+  for t in nm_guard nginx_manager; do
+    nft list table inet "$t" >/dev/null 2>&1 && nft delete table inet "$t" >>"$LOG_FILE" 2>&1 && ok "сняты правила таблицы $t"
+  done
+fi
+if has_systemd && [ -f /etc/systemd/system/nginx-manager-firewall.service ]; then
+  systemctl disable nginx-manager-firewall.service >/dev/null 2>&1 || true
+  rm -f /etc/systemd/system/nginx-manager-firewall.service
+fi
+F2B_CHANGED=0
+for f in /etc/fail2ban/jail.d/nginx-manager.local /etc/fail2ban/fail2ban.d/nginx-manager.local /etc/fail2ban/filter.d/nginx-manager-*.conf; do
+  [ -f "$f" ] && rm -f "$f" && F2B_CHANGED=1
+done
+if [ "$F2B_CHANGED" = 1 ]; then
+  command -v fail2ban-client >/dev/null 2>&1 && fail2ban-client reload >>"$LOG_FILE" 2>&1 || true
+  ok "jail и фильтры панели в fail2ban удалены (остальные настройки fail2ban не тронуты)"
+fi
+if [ -f /etc/systemd/system/suricata.service.d/nginx-manager.conf ] || [ -f /etc/suricata/nginx-manager.yaml ]; then
+  if has_systemd; then
+    systemctl disable --now suricata >/dev/null 2>&1 || true
+    rm -f /etc/systemd/system/suricata.service.d/nginx-manager.conf
+    rmdir /etc/systemd/system/suricata.service.d 2>/dev/null || true
+  fi
+  rm -f /etc/suricata/nginx-manager.yaml
+  ok "Suricata остановлена (её настраивала панель); запуск с собственными настройками: systemctl enable --now suricata"
+fi
+has_systemd && systemctl daemon-reload
 
 step "Конфигурация nginx"
 NGINX_BIN="$(command -v nginx || echo /usr/sbin/nginx)"

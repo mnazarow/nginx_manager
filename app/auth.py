@@ -73,6 +73,8 @@ class AuthService:
 
     def fail(self, ip: str) -> None:
         self.failures.setdefault(ip, []).append(time.time())
+        from .netsec.fail2ban import seclog
+        seclog("auth", ip)
 
     # ---- пользователи ---------------------------------------------------
     def users(self) -> List[Dict[str, Any]]:

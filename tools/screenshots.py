@@ -36,6 +36,19 @@ PAGES = [
     ("protection-vulns", "#/protection?tab=vulns", 3500),
     ("bans-peers", "#/bans?tab=peers", 3000), ("trusted", "#/trusted", 1500), ("settings-peers", "#/settings?tab=peers", 2000),
     ("settings-sbackup", "#/settings?tab=sbackup", 1500),
+    ("firewall", "#/firewall", 3500), ("firewall-rules", "#/firewall?tab=rules", 2500),
+    ("firewall-guard", "#/firewall?tab=guard", 2000), ("firewall-stats", "#/firewall?tab=stats", 3000),
+    ("firewall-analytics", "#/firewall?tab=analytics", 3500), ("firewall-log", "#/firewall?tab=log", 2500),
+    ("firewall-connections", "#/firewall?tab=connections", 2500), ("firewall-check", "#/firewall?tab=check", 2500),
+    ("firewall-settings", "#/firewall?tab=settings", 2000),
+    ("fail2ban", "#/fail2ban", 3500), ("fail2ban-jails", "#/fail2ban?tab=jails", 2500),
+    ("fail2ban-banned", "#/fail2ban?tab=banned", 2500), ("fail2ban-analytics", "#/fail2ban?tab=analytics", 3500),
+    ("fail2ban-history", "#/fail2ban?tab=history", 2500), ("fail2ban-filters", "#/fail2ban?tab=filters", 2500),
+    ("fail2ban-log", "#/fail2ban?tab=log", 2500), ("fail2ban-settings", "#/fail2ban?tab=settings", 2000),
+    ("ids", "#/ids", 3500), ("ids-alerts", "#/ids?tab=alerts", 2500), ("ids-analytics", "#/ids?tab=analytics", 3500),
+    ("ids-rules", "#/ids?tab=rules", 2500), ("ids-categories", "#/ids?tab=categories", 2500),
+    ("ids-sources", "#/ids?tab=sources", 2500), ("ids-custom", "#/ids?tab=custom", 2000),
+    ("ids-perf", "#/ids?tab=perf", 3000), ("ids-settings", "#/ids?tab=settings", 2000),
 ]
 # снимки части страницы: прокрутка к карточке с заголовком
 SCROLL = {"protection-intel": ("#/protection?tab=threats", "Обмен данными об угрозах", 3000),
@@ -48,7 +61,8 @@ SCENES = {"protection-ip", "protection-rule", "protection-ratelimit", "protectio
           "site-ip-denials", "ip-temp-access", "peers-transfer", "ip-link", "site-ip-links",
           *SCROLL, "geo-site", "sites-bulk", "backup-s3", "backup-restore", "backup-settings-restore",
           "site-ip-lists", "ip-bulk-file", "peers-compare", "backup-restore-sites", "trusted-lists",
-          "backup-second-storage", "backup-restore-preview"}  # снимки с действиями: --only geo-site,sites-bulk или --extras
+          "backup-second-storage", "backup-restore-preview", "firewall-rule", "firewall-apply", "netsec-ip", "ids-alert",
+          "ids-rule", "fail2ban-test"}  # снимки с действиями: --only geo-site,sites-bulk или --extras
 
 
 async def main(a):
@@ -411,6 +425,54 @@ async def scenes(page, a, only):
         await page.wait_for_timeout(500)
         await page.screenshot(path=f"{a.out}/trusted-lists.png")
         print("trusted-lists: ok")
+    await netsec_scenes(page, a, only)
+
+
+async def netsec_scenes(page, a, only):
+    """Брандмауэр, fail2ban, IDS/IPS: редактор правила, применение, карточка адреса, срабатывание, правило, проверка
+    фильтра."""
+    async def modal_shot(name, wait=".modal"):
+        await page.wait_for_selector(wait, timeout=20000)
+        await page.wait_for_timeout(700)
+        await page.screenshot(path=f"{a.out}/{name}.png")
+        await page.keyboard.press("Escape")
+        print(f"{name}: ok")
+    if not only or "firewall-rule" in only:
+        await page.goto(f"{a.url}/#/firewall?tab=rules")
+        await page.wait_for_timeout(2000)
+        await page.locator(".fw-rule").nth(5).locator("button[title='Изменить']").click()
+        await modal_shot("firewall-rule")
+    if not only or "firewall-apply" in only:
+        await page.goto(f"{a.url}/#/firewall?tab=rules")
+        await page.wait_for_timeout(2000)
+        await page.locator("button", has_text="Сохранить и применить").click()
+        await page.wait_for_selector(".modal details", timeout=20000)
+        await page.click(".modal details summary")
+        await modal_shot("firewall-apply", ".modal details[open]")
+    if not only or "netsec-ip" in only:
+        await page.goto(f"{a.url}/#/ids?tab=analytics")
+        await page.wait_for_timeout(3000)
+        await page.locator(".hbars a.mono").first.click()
+        await modal_shot("netsec-ip", ".modal .facts")
+    if not only or "ids-alert" in only:
+        await page.goto(f"{a.url}/#/ids?tab=alerts")
+        await page.wait_for_timeout(2500)
+        await page.locator("table.t tbody tr").first.locator("td:nth-child(3) a").click()
+        await modal_shot("ids-alert", ".modal .facts")
+    if not only or "ids-rule" in only:
+        await page.goto(f"{a.url}/#/ids?tab=rules&q=log4j")
+        await page.wait_for_timeout(2500)
+        await page.locator("table.t tbody tr").first.locator("td:nth-child(2) a").first.click()
+        await modal_shot("ids-rule", ".modal .rule-raw")
+    if not only or "fail2ban-test" in only:
+        await page.goto(f"{a.url}/#/fail2ban?tab=filters")
+        await page.wait_for_timeout(2000)
+        await page.fill("input[aria-label='Журнал на сервере']", "/var/log/nginx/nm-security.log")
+        await page.locator("button", has_text="Проверить").first.click()
+        await page.wait_for_selector(".card .hbars, .card .badge", timeout=30000)
+        await page.wait_for_timeout(1500)
+        await page.screenshot(path=f"{a.out}/fail2ban-test.png")
+        print("fail2ban-test: ok")
 
 
 async def extras(page, a):

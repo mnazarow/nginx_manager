@@ -413,6 +413,57 @@ SCHEMA: List[str] = [
     """
     ALTER TABLE ipaccess_links ADD COLUMN notify INTEGER NOT NULL DEFAULT 1;
     """,
+    # ---- v14: брандмауэр, fail2ban, IDS/IPS -----------------------------------------------------------------------
+    """
+    CREATE TABLE IF NOT EXISTS fw_minute (
+        ts INTEGER NOT NULL, counter TEXT NOT NULL, packets INTEGER NOT NULL DEFAULT 0,
+        bytes INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (ts, counter)
+    );
+    CREATE TABLE IF NOT EXISTS fw_drop_minute (
+        ts INTEGER NOT NULL, tag TEXT NOT NULL, src TEXT NOT NULL, dport INTEGER NOT NULL DEFAULT 0,
+        proto TEXT NOT NULL DEFAULT '', country TEXT NOT NULL DEFAULT '', n INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (ts, tag, src, dport, proto)
+    );
+    CREATE INDEX IF NOT EXISTS fw_drop_src ON fw_drop_minute(src, ts);
+    CREATE TABLE IF NOT EXISTS f2b_bans (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, jail TEXT NOT NULL, ip TEXT NOT NULL, ts REAL NOT NULL,
+        bantime INTEGER NOT NULL DEFAULT 0, bancount INTEGER NOT NULL DEFAULT 1, country TEXT NOT NULL DEFAULT '',
+        failures INTEGER NOT NULL DEFAULT 0, matches TEXT NOT NULL DEFAULT '', UNIQUE (jail, ip, ts)
+    );
+    CREATE INDEX IF NOT EXISTS f2b_bans_ts ON f2b_bans(ts);
+    CREATE INDEX IF NOT EXISTS f2b_bans_ip ON f2b_bans(ip);
+    CREATE TABLE IF NOT EXISTS f2b_status (
+        ts INTEGER NOT NULL, jail TEXT NOT NULL, failed INTEGER NOT NULL DEFAULT 0,
+        failed_total INTEGER NOT NULL DEFAULT 0, banned INTEGER NOT NULL DEFAULT 0,
+        banned_total INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (ts, jail)
+    );
+    CREATE TABLE IF NOT EXISTS ids_alerts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, sid INTEGER NOT NULL, gid INTEGER NOT NULL DEFAULT 1,
+        rev INTEGER NOT NULL DEFAULT 0, msg TEXT NOT NULL DEFAULT '', category TEXT NOT NULL DEFAULT '',
+        severity INTEGER NOT NULL DEFAULT 3, action TEXT NOT NULL DEFAULT 'allowed', proto TEXT NOT NULL DEFAULT '',
+        src_ip TEXT NOT NULL DEFAULT '', src_port INTEGER NOT NULL DEFAULT 0, dst_ip TEXT NOT NULL DEFAULT '',
+        dst_port INTEGER NOT NULL DEFAULT 0, app_proto TEXT NOT NULL DEFAULT '', country TEXT NOT NULL DEFAULT '',
+        host TEXT NOT NULL DEFAULT '', url TEXT NOT NULL DEFAULT '', extra TEXT NOT NULL DEFAULT '{}'
+    );
+    CREATE INDEX IF NOT EXISTS ids_alerts_ts ON ids_alerts(ts);
+    CREATE INDEX IF NOT EXISTS ids_alerts_src ON ids_alerts(src_ip, ts);
+    CREATE INDEX IF NOT EXISTS ids_alerts_sid ON ids_alerts(sid, ts);
+    CREATE TABLE IF NOT EXISTS ids_minute (
+        ts INTEGER NOT NULL, sid INTEGER NOT NULL, severity INTEGER NOT NULL DEFAULT 3,
+        category TEXT NOT NULL DEFAULT '', action TEXT NOT NULL DEFAULT 'allowed', n INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (ts, sid, action)
+    );
+    CREATE TABLE IF NOT EXISTS ids_src_minute (
+        ts INTEGER NOT NULL, ip TEXT NOT NULL, n INTEGER NOT NULL DEFAULT 0, severity INTEGER NOT NULL DEFAULT 3,
+        country TEXT NOT NULL DEFAULT '', PRIMARY KEY (ts, ip)
+    );
+    CREATE TABLE IF NOT EXISTS ids_perf (
+        ts INTEGER PRIMARY KEY, pkts INTEGER NOT NULL DEFAULT 0, kdrops INTEGER NOT NULL DEFAULT 0,
+        bytes INTEGER NOT NULL DEFAULT 0, alerts INTEGER NOT NULL DEFAULT 0, flows INTEGER NOT NULL DEFAULT 0,
+        invalid INTEGER NOT NULL DEFAULT 0, blocked INTEGER NOT NULL DEFAULT 0, memuse INTEGER NOT NULL DEFAULT 0,
+        uptime INTEGER NOT NULL DEFAULT 0
+    );
+    """,
 ]
 
 

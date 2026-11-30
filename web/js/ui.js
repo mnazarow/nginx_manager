@@ -62,7 +62,8 @@ const P = {
   power: 'M18.4 6.6a9 9 0 11-12.8 0M12 2v10', tool: 'M3 21l6-6M14 4l6 6-9 9-6-6z', file: 'M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8zM14 2v6h6',
   user: 'M20 21v-2a4 4 0 00-4-4H8a4 4 0 00-4 4v2M12 11a4 4 0 100-8 4 4 0 000 8z', key: 'M21 2l-2 2m-7.6 7.6a5.5 5.5 0 11-7.8 7.8 5.5 5.5 0 017.8-7.8zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4',
   import: 'M12 3v12M7 10l5 5 5-5M5 21h14', globe: 'M12 2a10 10 0 100 20 10 10 0 000-20zM2 12h20',
-  activity: 'M22 12h-4l-3 9L9 3l-3 9H2', bolt: 'M13 2L3 14h9l-1 8 10-12h-9l1-8z', lock: 'M5 11h14v10H5zM8 11V7a4 4 0 018 0v4',
+  activity: 'M22 12h-4l-3 9L9 3l-3 9H2', wall: 'M3 5h18v14H3zM3 9.7h18M3 14.3h18M9 5v4.7M15 5v4.7M6 9.7v4.6M12 9.7v4.6M18 9.7v4.6M9 14.3V19M15 14.3V19',
+  jail: 'M4 3h16v18H4zM8 3v18M12 3v18M16 3v18M4 10h16', radar: 'M12 2a10 10 0 1010 10M12 6a6 6 0 106 6M12 12l8-8M12 11a1 1 0 100 2 1 1 0 000-2z', bolt: 'M13 2L3 14h9l-1 8 10-12h-9l1-8z', lock: 'M5 11h14v10H5zM8 11V7a4 4 0 018 0v4',
 };
 export function icon(name, cls = '') {
   const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg');

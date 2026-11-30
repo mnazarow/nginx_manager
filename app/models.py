@@ -2381,13 +2381,14 @@ class PanelSettings(Model):
     event_channels: List[int] = F(factory=list, label="Каналы", tab="events", ui="channels",
                                   help="Пусто — уведомления о событиях выключены (события остаются в журнале «События»)")
     event_sources: List[Literal["certs", "config", "watchdog", "health", "auth", "panel", "backup", "geoip", "bans",
-                                "insights", "reports", "protection", "access"]] = F(
+                                "insights", "reports", "protection", "access", "firewall", "fail2ban", "ids"]] = F(
         factory=lambda: ["certs", "config", "watchdog", "auth", "panel", "backup", "geoip", "protection", "access"],
         label="Источники", tab="events",
         labels={"certs": "Сертификаты", "config": "Применение конфигурации", "watchdog": "Сторож nginx",
                 "health": "Бэкенды", "auth": "Вход в панель", "panel": "Сервис панели", "backup": "Резервные копии",
                 "geoip": "GeoIP", "bans": "Блокировки IP", "insights": "Анализ", "reports": "Отчёты",
-                "protection": "Защита от атак", "access": "Доступ по IP (ссылки)"},
+                "protection": "Защита от атак", "access": "Доступ по IP (ссылки)", "firewall": "Брандмауэр",
+                "fail2ban": "Fail2ban", "ids": "IDS/IPS"},
         help="Использование ссылки для доступа с отметкой «Сообщить, когда воспользуются» отправляется в каналы "
              "всегда — при любом выборе здесь и «Минимальном уровне»; в Telegram — с кнопкой «Закрыть доступ». "
              "«Доступ по IP» здесь — остальные события раздела (истёк временный доступ, не скачан список адресов)")
@@ -2553,6 +2554,11 @@ ALERT_METRICS = {
     "under_attack": ("Режим «Под атакой» включён (1 — да)", ""),
     "vuln_attempts": ("Попыток эксплуатации известных уязвимостей", "/мин"),
     "ipaccess_denied": ("Отказов «Доступа по IP» (сайты только с разрешённых адресов)", "/мин"),
+    "fw_drops": ("Брандмауэр: отброшено пакетов (по журналу)", "/мин"),
+    "f2b_bans": ("Fail2ban: новых блокировок за окно", "шт."),
+    "ids_alerts": ("IDS/IPS: срабатываний", "/мин"),
+    "ids_alerts_high": ("IDS/IPS: срабатываний высокой важности за окно", "шт."),
+    "ids_down": ("IDS/IPS включена, но Suricata не работает (1 — да)", ""),
 }
 
 
@@ -2784,14 +2790,20 @@ class DnsAccount(Model):
         return self
 
 
+from .netsec.models import (F2B_TABS, FIREWALL_TABS, IDS_TABS, Fail2banJail, Fail2banSettings,  # noqa: E402
+                            FirewallRule, FirewallSettings, IdsSettings, IdsSource, IdsSuppress)
+
 MODELS = {
+    "firewall": FirewallSettings, "firewall_rule": FirewallRule, "fail2ban": Fail2banSettings,
+    "fail2ban_jail": Fail2banJail, "ids": IdsSettings, "ids_source": IdsSource, "ids_suppress": IdsSuppress,
     "site": Site, "stream": Stream, "global": GlobalSettings, "panel": PanelSettings,
     "alert_rule": AlertRule, "alert_channel": AlertChannel, "certificate": CertificateRequest,
     "location": Location, "backend": Backend, "dns_account": DnsAccount,
     "protection": ProtectionSettings, "custom_rule": CustomRule, "threat_feed": ThreatFeed,
     "rate_rule": RateRule, "verified_bot": VerifiedBot,
 }
-TABS = {"site": SITE_TABS, "global": GLOBAL_TABS, "panel": PANEL_TABS, "protection": PROTECTION_TABS}
+TABS = {"site": SITE_TABS, "global": GLOBAL_TABS, "panel": PANEL_TABS, "protection": PROTECTION_TABS,
+        "firewall": FIREWALL_TABS, "fail2ban": F2B_TABS, "ids": IDS_TABS}
 
 
 # Подробные описания, рекомендации и примеры для подсказок и документации

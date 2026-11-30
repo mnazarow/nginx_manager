@@ -173,6 +173,7 @@ function widget(f, obj, ctx, p) {
     case 'int': case 'float': {
       if (f.ui === 'certificate') return certSelect(f, obj, ctx);
       if (f.ui === 'dnsaccount') return dnsAccountSelect(f, obj, ctx);
+      if (f.ui === 'expires') return expiresSelect(obj, f.key, f.label, () => changed(ctx, true));
       const inp = h('input', { type: 'number', value: v ?? '', min: f.min, max: f.max, step: f.type === 'float' ? 'any' : 1, class: invalid,
         placeholder: f.ph || '', oninput: (e) => { const s = e.target.value; set(s === '' ? (f.nullable ? null : f.default) : (f.type === 'int' ? parseInt(s, 10) : parseFloat(s))); } });
       return inp;

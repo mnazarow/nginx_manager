@@ -172,6 +172,7 @@ class Diagnostics:
                 self.c_nginx, self.c_config, self.c_ports, self.c_network, self.c_dns, self.c_backends,
                 self.c_certs, self.c_firewall, self.c_selinux, self.c_system, self.c_limits, self.c_logs,
                 self.c_errors, self.c_traffic, self.c_security, self.c_protection, self.c_time, self.c_backups,
+                self.c_netsec,
             ]
             results: List[Dict[str, Any]] = []
             outs = await asyncio.gather(*(asyncio.wait_for(c(), 60) for c in checks), return_exceptions=True)
@@ -719,6 +720,70 @@ class Diagnostics:
             else:
                 res.append(R("fw_none", g, "Firewall", INFO, "Локальный firewall не обнаружен. Проверьте правила "
                                                              "облачного провайдера (security groups)."))
+        return res
+
+    async def c_netsec(self) -> List[Dict[str, Any]]:
+        """Брандмауэр панели, fail2ban, IDS/IPS."""
+        g = "Защита сети"
+        res = []
+        fw = self.app.firewall
+        cfg = fw.settings()
+        if fw.pending or self.app.db.kv_get("firewall_pending"):
+            res.append(R("nsec_fw_pending", g, "Брандмауэр панели", WARN, "Применённые правила ждут подтверждения — "
+                         "без него вернутся прежние", hint="Раздел «Брандмауэр» → «Подтвердить»"))
+        elif cfg.enabled:
+            env = await asyncio.to_thread(fw.env, True)
+            ok = "nm_guard" in env.get("tables", [])
+            if not ok:
+                res.append(R("nsec_fw", g, "Брандмауэр панели", FAIL, "Включён, но правил панели нет в ядре (сняты "
+                             "вручную или другой программой)", fix="fw_resync", fix_label="Применить заново"))
+            else:
+                ctx = await asyncio.to_thread(fw.context, cfg)
+                closed = await asyncio.to_thread(fw.closed_listening, cfg, ctx)
+                if closed:
+                    res.append(R("nsec_fw_closed", g, "Брандмауэр панели", WARN, "Закрыты порты, которые сервер "
+                                 "слушает: " + ", ".join(f"{c['port']}/{c['proto']}" for c in closed[:10]),
+                                 hint="Если они нужны снаружи — «Брандмауэр» → «Разрешить слушающие порты»"))
+                else:
+                    res.append(R("nsec_fw", g, "Брандмауэр панели", OK, f"правила применены ({fw.last_apply.get('engine') or 'nftables'})"))
+        else:
+            res.append(R("nsec_fw", g, "Брандмауэр панели", INFO, "выключен — порты сервера закрывает только "
+                         "системный брандмауэр или облако"))
+        f2b = self.app.fail2ban
+        if not f2b.installed():
+            res.append(R("nsec_f2b", g, "Fail2ban", INFO, "не установлен — подбор паролей SSH и панели не "
+                         "блокируется на уровне сети", fix="install_fail2ban", fix_label="Установить fail2ban"))
+        elif not await asyncio.to_thread(f2b.running):
+            res.append(R("nsec_f2b", g, "Fail2ban", FAIL if f2b.settings().managed else WARN, "установлен, но не "
+                         "запущен", fix="f2b_start", fix_label="Запустить"))
+        else:
+            res.append(R("nsec_f2b", g, "Fail2ban", OK, "работает"))
+        ids = self.app.ids
+        icfg = ids.settings()
+        if icfg.enabled:
+            if not ids.installed():
+                res.append(R("nsec_ids", g, "IDS/IPS", FAIL, "включена, но Suricata не установлена",
+                             fix="install_suricata", fix_label="Установить Suricata"))
+            elif not ids.running():
+                res.append(R("nsec_ids", g, "IDS/IPS", FAIL, "включена, но Suricata не работает",
+                             fix="ids_start", fix_label="Запустить"))
+            else:
+                perf = ids.perf or {}
+                if perf.get("drop_pct", 0) > 1:
+                    res.append(R("nsec_ids_drops", g, "IDS/IPS", WARN, f"Suricata не успевает: потеряно "
+                                 f"{perf['drop_pct']}% пакетов", hint="Отключите лишние категории правил, увеличьте "
+                                 "число потоков (runmode workers) или ресурсы сервера"))
+                else:
+                    res.append(R("nsec_ids", g, "IDS/IPS", OK, f"работает ({icfg.mode.upper()})"))
+            st = ids.update_state or {}
+            if icfg.update_hours and time.time() - st.get("ts", 0) > icfg.update_hours * 3600 * 3:
+                res.append(R("nsec_ids_rules", g, "Правила IDS/IPS", WARN, "давно не обновлялись" if st.get("ts")
+                             else "ещё не загружены", fix="ids_update", fix_label="Обновить правила"))
+            elif st and not st.get("test_ok", True):
+                res.append(R("nsec_ids_rules", g, "Правила IDS/IPS", WARN, "последнее обновление не принято Suricata",
+                             details=st.get("test_errors", "")[:3000]))
+        elif ids.installed():
+            res.append(R("nsec_ids", g, "IDS/IPS", INFO, "Suricata установлена, но не включена в панели"))
         return res
 
     async def c_selinux(self) -> List[Dict[str, Any]]:
@@ -1341,6 +1406,27 @@ class Diagnostics:
         if action == "fix_webroot":
             settings.ensure_dirs()
             return {"ok": True, "output": "Каталог создан, права исправлены"}
+        if action == "fw_resync":
+            await self.app.firewall.resync()
+            return {"ok": True, "output": "Правила применены заново"}
+        if action == "install_fail2ban":
+            res = await self._pkg_install(["fail2ban"])
+            if res["ok"]:
+                await asyncio.to_thread(self.app.fail2ban.start)
+            return res
+        if action == "f2b_start":
+            ok, out = await asyncio.to_thread(self.app.fail2ban.start)
+            return {"ok": ok, "output": out}
+        if action == "install_suricata":
+            res = await self._pkg_install(["suricata"] if which("apt-get") else ["epel-release", "suricata"])
+            self.app.ids._ips_supported = None
+            return res
+        if action == "ids_start":
+            ok, out = await asyncio.to_thread(self.app.ids.start, self.app.ids.settings())
+            return {"ok": ok, "output": out[-3000:]}
+        if action == "ids_update":
+            st = await self.app.ids.update(user=username)
+            return {"ok": st.get("test_ok", False), "output": f"включено правил: {st['stats']['enabled']}"}
         if action == "install_certbot":
             return await self._pkg_install(["certbot"])
         if action == "install_dns_plugin":

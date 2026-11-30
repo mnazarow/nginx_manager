@@ -2208,3 +2208,4 @@ from . import sync as _sync  # noqa: E402,F401 — регистрирует ма
 from . import trusted as _trusted  # noqa: E402,F401 — регистрирует маршруты раздела «Доверенные адреса»
 from . import access_links as _access_links  # noqa: E402,F401 — регистрирует маршруты ссылок временного доступа
 from . import settings_backup as _settings_backup  # noqa: E402,F401 — регистрирует маршруты копии всех настроек
+from . import netsec as _netsec  # noqa: E402,F401 — регистрирует маршруты брандмауэра, fail2ban и IDS/IPS

@@ -84,7 +84,7 @@ export function timeChart(canvas, series, opts = {}) {
           ticks: { autoSkip: true, maxTicksLimit: opts.maxTicks || 7, maxRotation: 0, callback(v) { return xFmt(+this.getLabelForValue(v)); } } },
         y: { stacked: !!opts.stacked, beginAtZero: opts.min0 !== false, grid: { display: true }, border: { display: false },
           suggestedMax: opts.suggestedMax, max: opts.max,
-          ticks: { maxTicksLimit: 5, callback: (v) => (opts.yFmt || String)(v) } },
+          ticks: { maxTicksLimit: 5, precision: opts.int ? 0 : undefined, callback: (v) => (opts.yFmt || String)(v) } },
       },
     },
   });
@@ -130,7 +130,7 @@ export function barChart(canvas, labels, values, opts = {}) {
           callback: opts.horizontal ? (v) => (opts.fmt || String)(v) : function (v) { const l = this.getLabelForValue(v); return String(l).length > 14 ? String(l).slice(0, 13) + '…' : l; } },
           beginAtZero: true },
         y: { grid: { display: !opts.horizontal }, border: { display: false }, beginAtZero: true,
-          ticks: { maxTicksLimit: 5, callback: opts.horizontal ? function (v) { const l = this.getLabelForValue(v); return String(l).length > 22 ? String(l).slice(0, 21) + '…' : l; } : (v) => (opts.fmt || String)(v) } },
+          ticks: { maxTicksLimit: 5, precision: opts.int && !opts.horizontal ? 0 : undefined, callback: opts.horizontal ? function (v) { const l = this.getLabelForValue(v); return String(l).length > 22 ? String(l).slice(0, 21) + '…' : l; } : (v) => (opts.fmt || String)(v) } },
       },
     },
   });

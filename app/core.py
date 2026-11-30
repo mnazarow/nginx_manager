@@ -103,6 +103,12 @@ class App:
         self.geoupdate = GeoUpdater(self)
         from .services.access_links import GrantSync
         self.grants = GrantSync(self)
+        from .netsec.fail2ban import Fail2banService
+        from .netsec.firewall import FirewallService
+        from .netsec.ids import IdsService
+        self.firewall = FirewallService(self)
+        self.fail2ban = Fail2banService(self)
+        self.ids = IdsService(self)
         self.stats.agg.protection = self.protection
         self.alerts.site_name = self._site_name
         self.clients: Set[WSClient] = set()
@@ -207,7 +213,19 @@ class App:
                        loop.create_task(self.periodic(), name="periodic"),
                        loop.create_task(self.protection.run(), name="protection"),
                        loop.create_task(self.peers.run(), name="peers"),
-                       loop.create_task(self.tgbot.run(), name="tg-actions")]
+                       loop.create_task(self.tgbot.run(), name="tg-actions"),
+                       loop.create_task(self.firewall.run(), name="firewall"),
+                       loop.create_task(self.fail2ban.run(), name="fail2ban"),
+                       loop.create_task(self.ids.run(), name="ids")]
+        try:  # правила брандмауэра: применение могло не дождаться подтверждения до перезапуска панели
+            pend = self.db.kv_get("firewall_pending")
+            if pend:  # срок ещё идёт — подтвердить можно и после перезапуска; истёк — откат (tick_pending)
+                self.firewall.pending = pend
+                await self.firewall.tick_pending()
+            elif self.firewall.settings().enabled:
+                await self.firewall.resync()
+        except Exception:  # noqa: BLE001
+            log.exception("брандмауэр: не удалось восстановить правила при запуске")
         try:  # режим «Под атакой» мог закончиться, пока панель не работала
             await self.protection.sync_attack_file()
         except Exception:  # noqa: BLE001
@@ -222,6 +240,8 @@ class App:
         self.db.on_event = None
         try:
             self.protection.flush()
+            self.ids.flush()
+            self.firewall.flush_drops()
         except Exception:  # noqa: BLE001
             pass
         from .utils import _BACKGROUND
@@ -451,6 +471,33 @@ class App:
     # ------------------------------------------------------------------
     #  Метрики для оповещений
     # ------------------------------------------------------------------
+    def netsec_metric(self, m: str, window: int) -> Tuple[Optional[float], str]:
+        """Метрики оповещений брандмауэра, fail2ban и IDS/IPS."""
+        since = time.time() - window
+        minutes = max(1.0, window / 60)
+        if m == "fw_drops":
+            self.firewall.flush_drops()
+            rows = self.db.query("SELECT src, SUM(n) n FROM fw_drop_minute WHERE ts>=? GROUP BY src ORDER BY n DESC",
+                                 (int(since // 60 * 60),))
+            return round(sum(r["n"] for r in rows) / minutes, 2), ", ".join(f"{r['src']}: {r['n']}" for r in rows[:5])
+        if m == "f2b_bans":
+            rows = self.db.query("SELECT jail, ip FROM f2b_bans WHERE ts>=? ORDER BY ts DESC", (since,))
+            return float(len(rows)), ", ".join(f"{r['ip']} ({r['jail']})" for r in rows[:8])
+        if m == "ids_down":
+            if not self.ids.settings().enabled or not self.ids.installed():
+                return 0.0, ""
+            return (0.0 if self.ids.running() else 1.0), ""
+        self.ids.flush()
+        q = "SELECT sid, SUM(n) n FROM ids_minute WHERE ts>=?" + (" AND severity=1" if m == "ids_alerts_high" else "")
+        rows = self.db.query(q + " GROUP BY sid ORDER BY n DESC", (int(since // 60 * 60),))
+        total = sum(r["n"] for r in rows)
+        detail = ""
+        if rows:
+            msgs = {r["sid"]: r["msg"] for r in self.db.query(
+                "SELECT sid, MAX(msg) msg FROM ids_alerts WHERE ts>=? GROUP BY sid", (since,))}
+            detail = "\n".join(f"{msgs.get(r['sid'], 'sid ' + str(r['sid']))}: {r['n']}" for r in rows[:5])
+        return (float(total) if m == "ids_alerts_high" else round(total / minutes, 2)), detail
+
     def metric(self, rule: AlertRule) -> Tuple[Optional[float], str]:
         m = rule.metric
         site = rule.site or "*"
@@ -494,6 +541,8 @@ class App:
             minutes = max(1.0, (time.time() - start) / 60)
             top = sorted(by.items(), key=lambda x: -x[1])[:5]
             return round(sum(by.values()) / minutes, 2), ", ".join(f"{ip}: {n}" for ip, n in top)
+        if m in ("fw_drops", "f2b_bans", "ids_alerts", "ids_alerts_high", "ids_down"):
+            return self.netsec_metric(m, rule.window)
         if m == "autobans":
             n = self.db.scalar("SELECT COUNT(*) FROM events WHERE source='bans' AND ts>=? AND message LIKE "
                                "'Автоблокировка%'", (time.time() - rule.window,))

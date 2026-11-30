@@ -390,7 +390,7 @@ UNSAFE = {"/api/nginx/{action}", "/api/config/apply", "/api/config/versions/{vid
           "/api/backup/import", "/api/alerts/channels/test", "/api/reports/send", "/api/certs", "/api/certs/{cid}/renew",
           "/api/import/nginx/commit", "/api/users/{uid}", "/api/auth/password", "/api/auth/logout",
           "/api/auth/sessions/{sid}", "/api/backup/create", "/api/geo/rebuild", "/api/diagnostics/run",
-          "/api/health/check", "/api/certs/selftest"}
+          "/api/health/check", "/api/certs/selftest", "/api/fail2ban/install", "/api/ids/install"}  # установка пакетов
 GARBAGE_QUERY = [{}, {"from": "abc", "to": "-1", "limit": "-5", "offset": "x", "site": "../../etc/passwd",
                       "minutes": "1e309", "days": "0", "weeks": "999", "slo": "NaN", "points": "0", "q": "%' OR 1=1 --",
                       "status": "5xx", "kind": "bogus", "seconds": "-1", "period": "year", "key": "\x00"}]

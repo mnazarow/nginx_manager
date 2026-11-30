@@ -13,7 +13,8 @@ export const NAV = [
     ['/sites', 'Сайты', 'sites'], ['/streams', 'TCP/UDP-потоки', 'stream'], ['/certs', 'Сертификаты', 'cert'],
     ['/global', 'Настройки nginx', 'sliders'], ['/versions', 'Версии конфигурации', 'history']]],
   ['Защита', [
-    ['/protection', 'Защита от атак', 'guard'], ['/bans', 'Блокировки IP', 'ban'], ['/trusted', 'Доверенные адреса', 'trusted']]],
+    ['/protection', 'Защита от атак', 'guard'], ['/bans', 'Блокировки IP', 'ban'], ['/trusted', 'Доверенные адреса', 'trusted'],
+    ['/firewall', 'Брандмауэр', 'wall'], ['/fail2ban', 'Fail2ban', 'jail'], ['/ids', 'IDS/IPS', 'radar']]],
   ['Обслуживание', [
     ['/diagnostics', 'Диагностика', 'stethoscope'], ['/alerts', 'Оповещения', 'bell'], ['/events', 'События', 'activity']]],
   ['Администрирование', [
@@ -28,6 +29,7 @@ const PAGES = {
   '/versions': 'versions', '/diagnostics': 'diagnostics', '/alerts': 'alerts', '/events': 'events', '/users': 'users',
   '/audit': 'audit', '/settings': 'settings', '/backup': 'backup', '/docs': 'docs', '/profile': 'profile',
   '/bans': 'bans', '/insights': 'insights', '/protection': 'protection', '/trusted': 'trusted',
+  '/firewall': 'firewall', '/fail2ban': 'fail2ban', '/ids': 'ids',
 };
 
 export const ctx = { state: null, schema: null, user: null, cleanup: null, route: '', params: {} };
