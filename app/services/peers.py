@@ -166,11 +166,8 @@ class PeerSync:
 
     def netsec_bundle(self) -> Dict[str, Any]:
         """Переносимые настройки брандмауэра, fail2ban и IDS/IPS (зависящие от сервера получатель оставит свои)."""
-        from ..netsec import ids as I
-        local = I.local_rules_path()
-        return {"firewall": self.app.firewall.settings().model_dump(), "fail2ban": self.app.fail2ban.settings().model_dump(),
-                "ids": self.app.ids.settings().model_dump(),
-                "local_rules": local.read_text() if local.exists() else ""}
+        from ..netsec import portable
+        return portable.bundle(self.app)
 
     def push_netsec(self, only: Optional[str] = None) -> Dict[str, Any]:
         """Отправить сетевую защиту. Брандмауэр получатель применяет с подтверждением; подтверждаем вторым запросом —
@@ -323,6 +320,17 @@ class PeerSync:
                 parts += [f"{kind}:diff:{x['key']}:{','.join(x['fields'])}" for x in o["changed"]]
             parts += [f"global:{x}" for x in r["global"]] + [f"protection:{x}" for x in r["protection"]]
             parts += [f"trusted:{x}" for x in r["trusted"]["only_here"] + r["trusted"]["only_there"]]
+            ns = r.get("netsec") or {}
+            for part, kinds in (("firewall", ("rules",)), ("fail2ban", ("jails", "filters"))):
+                for kind in kinds:
+                    for side, xs in ((ns.get(part) or {}).get(kind) or {}).items():
+                        parts += [f"netsec:{part}:{kind}:{side}:{x}" for x in xs]
+            for part in ("firewall", "fail2ban", "ids"):
+                parts += [f"netsec:{part}:field:{x}" for x in (ns.get(part) or {}).get("fields") or []]
+            if (ns.get("firewall") or {}).get("order"):
+                parts.append("netsec:firewall:order")
+            if (ns.get("ids") or {}).get("local_rules"):
+                parts.append("netsec:ids:local_rules")
             sig = hashlib.sha256(_json.dumps(sorted(parts), ensure_ascii=False).encode()).hexdigest()[:16]
             cur.update(at=now, total=r["total"], sig=sig, error="")
             if r["total"] and sig != prev.get("sig"):
@@ -334,7 +342,8 @@ class PeerSync:
                         f"потоков с различиями: {len(t_['only_here']) + len(t_['only_there']) + len(t_['changed'])}"
                         if t_["only_here"] or t_["only_there"] or t_["changed"] else "",
                         f"общие настройки nginx: {', '.join(r['global'][:4])}" if r["global"] else "",
-                        f"защита: {', '.join(r['protection'][:4])}" if r["protection"] else ""]
+                        f"защита: {', '.join(r['protection'][:4])}" if r["protection"] else "",
+                        f"сетевая защита: различий {ns['total']}" if ns.get("total") else ""]
                 self.db.event("warning", "peers", f"Конфигурация расходится с сервером «{peer.name}»: различий "
                               f"{r['total']} — " + "; ".join(b for b in bits if b)
                               + ". «Блокировки IP → Другие серверы → Сравнить»", {"peer": peer.id})

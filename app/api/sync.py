@@ -24,7 +24,7 @@ async def sync_hello(request: Request, user=Depends(viewer)):
     """Проверка связи другим сервером: имя, версия и идентификатор этого сервера."""
     app = _nm(request)
     o = app.peers.origin()
-    return {**o, "version": VERSION, "role": user["role"]}
+    return {**o, "version": VERSION, "role": user["role"], "scope": user.get("scope") or ""}
 
 
 @router.post("/sync/bans")

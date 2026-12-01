@@ -133,6 +133,7 @@ def test_eve_logrotate_and_rotate_if_big(monkeypatch):
     svc.write_logrotate(cfg)
     text = I.LOGROTATE.read_text()
     assert "maxsize 16M" in text and "rotate 3" in text and "copytruncate" in text and str(I.eve_dir()) in text
+    assert I.eve_dir().stat().st_mode & 0o777 == 0o750  # pcap и eve.json — только root
     assert "filename: nginx-manager/eve.json" in svc.render_config(cfg)
     svc.save(cfg)
     p = I.eve_path()
@@ -188,14 +189,15 @@ def test_ids_traffic_ingest_and_report():
         svc.settings())
     assert "--set" not in svc.run_args(IdsSettings(eve_types=["dns"]))
     # ограничение числа ключей за час: лишние — в «(прочие)»
-    old = I.TRAFFIC_KEYS_PER_HOUR
+    from app.netsec import ids_eve
+    old = ids_eve.TRAFFIC_KEYS_PER_HOUR
     try:
-        I.TRAFFIC_KEYS_PER_HOUR = 2
+        ids_eve.TRAFFIC_KEYS_PER_HOUR = 2
         svc.ingest([_ev("dns", "192.0.2.10", "198.51.100.53", dns={"type": "query", "rrname": f"h{i}.example"})
                     for i in range(5)])
         svc.flush()
     finally:
-        I.TRAFFIC_KEYS_PER_HOUR = old
+        ids_eve.TRAFFIC_KEYS_PER_HOUR = old
     assert app.db.scalar("SELECT n FROM ids_traffic WHERE kind='dns' AND key='(прочие)'") == 5
     svc.save(IdsSettings(keep_days=1))
     app.db.execute("UPDATE ids_traffic SET ts=ts-3*86400")

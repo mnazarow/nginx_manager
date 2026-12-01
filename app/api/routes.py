@@ -13,7 +13,7 @@ from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Res
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from pydantic import BaseModel
 
-from ..auth import COOKIE, ROLE_LABELS, ROLES, admin, operator, viewer
+from ..auth import COOKIE, ROLE_LABELS, ROLES, SYNC_SCOPE, admin, operator, viewer
 from ..config import DOCS_DIR, VERSION, settings
 from ..models import (CLOUDFLARE_IPS, DNS_PROVIDERS, DNS_SECRET_FIELDS, AlertChannel, AlertRule, CertificateRequest,
                       DnsAccount, GlobalSettings, PanelSettings, Site, Stream)
@@ -197,12 +197,13 @@ async def tokens(request: Request, user=Depends(viewer)):
 async def create_token(request: Request, name: str = Body(...), days: int = Body(0), role: str = Body(""),
                        user=Depends(viewer)):
     """Создать API-токен: {name, days (0 — бессрочно), role}. role = viewer | operator | admin — не выше своей роли;
-    пусто — как у пользователя. Токен показывается один раз."""
+    sync — для другого сервера: ваши права, но только для обмена между серверами (/api/sync/…); пусто — как у
+    пользователя. Токен показывается один раз."""
     if user.get("via") == "token":  # иначе утёкший токен мог бы выпустить себе «запасной», переживающий отзыв
         raise HTTPException(403, "Создавать токены можно только из браузерной сессии («Мой профиль»)")
-    if role and role not in ROLE_LABELS:
-        raise HTTPException(400, "Роль токена: viewer, operator или admin")
-    if role and ROLES[role] > ROLES.get(user["role"], 0):
+    if role and role not in ROLE_LABELS and role != SYNC_SCOPE:
+        raise HTTPException(400, "Роль токена: viewer, operator, admin или sync")
+    if role and role != SYNC_SCOPE and ROLES[role] > ROLES.get(user["role"], 0):
         raise HTTPException(403, f"Роль токена не может быть выше вашей («{ROLE_LABELS.get(user['role'], user['role'])}»)")
     if not 0 <= days <= 3650:
         raise HTTPException(400, "Срок токена — от 0 (бессрочно) до 3650 дней")

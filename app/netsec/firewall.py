@@ -961,18 +961,136 @@ class FirewallService:
             else:
                 self.pending = None
                 self.db.kv_set("firewall_pending", None)
+                self.record_version(cfg.model_dump(), username)
             self.db.event("info", "firewall", f"Правила брандмауэра применены ({res['engine']})"
                           + (" — ждут подтверждения" if self.pending else ""), {"user": username,
                                                                                  "warnings": res["warnings"]})
             return res
 
+    # ---------------------------------------------------------------- открыть порт по ссылке («стук»)
+    KNOCK_TTL = 900  # ссылка действует 15 минут и только один раз
+
+    def knock_create(self, ports: str, proto: str, hours: float, who: str) -> str:
+        """Одноразовая ссылка: кто её откроет, тому порт откроется на hours часов с его адреса."""
+        import hashlib
+        import secrets
+        ports = ", ".join(ports_list(ports))
+        if not ports:
+            raise ValueError("Укажите порт")
+        if proto not in ("tcp", "udp", "tcp+udp"):
+            raise ValueError("Протокол — tcp, udp или tcp+udp")
+        if not 0 < hours <= 24 * 7:
+            raise ValueError("Срок — от нескольких минут до недели")
+        token = secrets.token_urlsafe(24)
+        now = time.time()
+        knocks = {k: v for k, v in (self.db.kv_get("fw_knocks", {}) or {}).items() if v.get("expires", 0) > now}
+        knocks[hashlib.sha256(token.encode()).hexdigest()] = {"ports": ports, "proto": proto, "hours": hours,
+                                                              "who": who[:120], "created": now,
+                                                              "expires": now + self.KNOCK_TTL}
+        self.db.kv_set("fw_knocks", knocks)
+        return token
+
+    def knock_info(self, token: str) -> Optional[Dict[str, Any]]:
+        import hashlib
+        k = (self.db.kv_get("fw_knocks", {}) or {}).get(hashlib.sha256(token.encode()).hexdigest())
+        return k if k and k.get("expires", 0) > time.time() else None
+
+    async def knock_use(self, token: str, ip: str) -> Dict[str, Any]:
+        """Открыть порт адресу, открывшему ссылку: разрешающее правило с этим адресом и сроком — первым в списке;
+        применяется без подтверждения (правило только разрешает — доступ им не потерять)."""
+        import hashlib
+        h = hashlib.sha256(token.encode()).hexdigest()
+        knocks = self.db.kv_get("fw_knocks", {}) or {}
+        k = knocks.pop(h, None)
+        self.db.kv_set("fw_knocks", knocks)
+        if not k or k.get("expires", 0) <= time.time():
+            raise ValueError("Ссылка устарела или уже использована — запросите новую")
+        try:
+            addr = ipaddress.ip_address(ip)
+        except ValueError:
+            raise ValueError("Не удалось определить ваш адрес") from None
+        cfg = self.settings()
+        if not cfg.enabled:
+            raise ValueError("Брандмауэр панели выключен — порты закрывает системный брандмауэр, панель их не открывает")
+        rule = FirewallRule(name=f"По ссылке: {k['who']}"[:80], ports=k["ports"], proto=k["proto"],
+                            sources=[str(addr)], expires=time.time() + k["hours"] * 3600,
+                            comment=f"открыто по одноразовой ссылке ({k['who']})")
+        cfg.rules.insert(0, rule)
+        cfg = FirewallSettings.model_validate(cfg.model_dump())
+        if self.pending:
+            raise ValueError("Сейчас другие правила ждут подтверждения — повторите через пару минут")
+        await self.apply(cfg, f"ссылка из Telegram ({k['who']})", confirm=False)
+        self.db.event("info", "firewall", f"Порт {k['ports']}/{k['proto']} открыт для {addr} на "
+                      f"{k['hours']:g} ч по одноразовой ссылке ({k['who']})", {"ip": str(addr)})
+        return {"ip": str(addr), "ports": k["ports"], "proto": k["proto"], "until": rule.expires}
+
     def confirm(self, username: str) -> bool:
         if not self.pending:
             return False
+        who = self.pending.get("user") or username
         self.pending = None
         self.db.kv_set("firewall_pending", None)
         self.db.event("info", "firewall", f"Применение правил брандмауэра подтверждено ({username})")
+        applied = self.db.kv_get(KV_APPLIED)
+        if applied:
+            self.record_version(applied, who, f"подтверждено: {username}" if username != who else "")
         return True
+
+    # ---------------------------------------------------------------- версии применённых правил
+    @staticmethod
+    def _hash(cfg: Dict[str, Any]) -> str:
+        import hashlib
+        return hashlib.sha256(json.dumps(cfg, sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:16]
+
+    def record_version(self, cfg: Dict[str, Any], user: str, note: str = "") -> Optional[int]:
+        """Запомнить применённые (и подтверждённые) правила — для истории, сравнения и возврата. Одинаковые подряд не
+        повторяются; хранится 100 последних."""
+        h = self._hash(cfg)
+        last = self.db.one("SELECT id, hash FROM fw_versions ORDER BY id DESC LIMIT 1")
+        if last and last["hash"] == h:
+            return None
+        vid = self.db.execute("INSERT INTO fw_versions(ts, user, note, hash, cfg) VALUES(?,?,?,?,?)",
+                              (time.time(), user[:120], note[:200], h, json.dumps(cfg, ensure_ascii=False)))
+        self.db.execute("DELETE FROM fw_versions WHERE id NOT IN (SELECT id FROM fw_versions ORDER BY id DESC "
+                        "LIMIT 100)")
+        return vid
+
+    def versions(self) -> List[Dict[str, Any]]:
+        applied = self.db.kv_get(KV_APPLIED)
+        cur = self._hash(applied) if applied else ""
+        out = []
+        for r in self.db.query("SELECT id, ts, user, note, hash, cfg FROM fw_versions ORDER BY id DESC"):
+            cfg = json.loads(r.pop("cfg"))
+            out.append({**r, "rules": len(cfg.get("rules") or []), "enabled": cfg.get("enabled"),
+                        "current": r["hash"] == cur})
+        return out
+
+    def version(self, vid: int) -> FirewallSettings:
+        r = self.db.one("SELECT cfg FROM fw_versions WHERE id=?", (vid,))
+        if not r:
+            raise ValueError("Версия не найдена")
+        return FirewallSettings.model_validate(json.loads(r["cfg"]))
+
+    def version_diff(self, vid: int) -> Dict[str, Any]:
+        """Чем версия отличается от сохранённых сейчас настроек: правила (по идентификатору) и поля."""
+        old = self.version(vid).model_dump()
+        new = self.settings().model_dump()
+        ro = {r["id"]: r for r in old.get("rules") or []}
+        rn = {r["id"]: r for r in new.get("rules") or []}
+        from .models import FirewallSettings as FS
+
+        def label(k: str) -> str:
+            f = FS.model_fields.get(k)
+            extra = (f.json_schema_extra if f else None) or {}
+            return (extra.get("label") or k) if isinstance(extra, dict) else k
+        return {
+            "id": vid,
+            "removed": [ro[k].get("name") or k for k in ro if k not in rn],  # есть в версии, нет сейчас
+            "added": [rn[k].get("name") or k for k in rn if k not in ro],  # появились после версии
+            "changed": [rn[k].get("name") or k for k in rn if k in ro and rn[k] != ro[k]],
+            "order": [k for k in ro if k in rn] != [k for k in rn if k in ro],
+            "fields": [label(k) for k in sorted(set(old) | set(new)) if k != "rules" and old.get(k) != new.get(k)],
+        }
 
     async def rollback(self, reason: str = "нет подтверждения") -> Dict[str, Any]:
         pend = self.pending or self.db.kv_get("firewall_pending") or {}
@@ -1166,6 +1284,7 @@ class FirewallService:
     async def run(self) -> None:
         last_counters = 0.0
         last_clean = time.time() - 3000  # первая чистка — через 10 минут после запуска
+        last_docker = time.time() - 240
         while True:
             try:
                 now = time.time()
@@ -1186,6 +1305,9 @@ class FirewallService:
                     self.check_schedule(now)
                     if self.settings().watch_outbound:
                         await asyncio.to_thread(self.sample_outbound)
+                if now - last_docker >= 300:
+                    last_docker = now
+                    await asyncio.to_thread(self.check_docker_ports)
                 if self.ban_dirty and not self.pending:
                     self.ban_dirty = False
                     if self.settings().enabled and self.settings().bans_to_firewall:
@@ -1257,10 +1379,56 @@ class FirewallService:
             if str(a) not in cc:
                 cc[str(a)] = (geo.country(str(a)) if geo and a.is_global else "") or ""
         if agg:
+            self.notify_new_outbound(agg, cc)
             self.db.executemany("INSERT INTO fw_out_hour(ts, dst, dport, proto, process, n, country) "
                                 "VALUES(?,?,?,?,?,?,?) ON CONFLICT(ts, dst, dport, proto, process) DO UPDATE SET "
                                 "n=n+excluded.n", [(*k, v, cc.get(k[1], "")) for k, v in agg.items()])
         return len(agg)
+
+    def notify_new_outbound(self, agg: Counter, cc: Dict[str, str]) -> List[Tuple[str, str, int]]:
+        """Веб-сервер или приложение из списка впервые подключается к адресу — событие (раз на адрес и программу).
+        Первые сутки сбора — обучение: событий нет."""
+        cfg = self.settings()
+        if not cfg.watch_outbound or not cfg.notify_new_outbound:
+            return []
+        first = self.db.scalar("SELECT MIN(ts) FROM fw_out_hour")
+        if not first or time.time() - first < 86400:
+            return []
+        watch = tuple(w.lower() for w in cfg.outbound_watch if w)
+        found = []
+        for (_h, dst, dport, proto, proc), _n in agg.items():
+            name = (proc or "").lower()
+            if not name or not name.startswith(watch):
+                continue
+            if self.db.scalar("SELECT 1 FROM fw_out_hour WHERE dst=? AND dport=? AND process=? LIMIT 1",
+                              (dst, dport, proc)):
+                continue
+            found.append((proc, dst, dport))
+            self.db.event("warning", "firewall",
+                          f"Новый адресат: {proc} подключается к {dst}:{dport}/{proto}"
+                          + (f" ({cc[dst]})" if cc.get(dst) else "") + " — раньше не подключался. Если это не "
+                          "обновление или новая интеграция сайта, проверьте сервер", {"ip": dst, "process": proc,
+                                                                                    "port": dport, "outbound": True})
+        return found
+
+    def check_docker_ports(self) -> List[Dict[str, Any]]:
+        """Контейнер опубликовал порт, открытый всем мимо правил брандмауэра, — событие (раз на контейнер и порт)."""
+        cfg = self.settings()
+        if not cfg.notify_docker_ports or cfg.docker_ports == "rules" or not self.env().get("docker"):
+            return []
+        pubs = [x for x in self.docker_published() if not x["local_only"]]
+        seen = set(self.db.kv_get("fw_docker_seen", []) or [])
+        new = [x for x in pubs if f"{x['container']}:{x['port']}/{x['proto']}" not in seen]
+        for x in new:
+            self.db.event("warning", "firewall",
+                          f"Docker: контейнер {x['container']} ({x['image']}) опубликовал порт {x['port']}/{x['proto']} "
+                          "— он открыт всему интернету мимо правил брандмауэра. Опубликуйте его на 127.0.0.1 или "
+                          "включите «Опубликованные порты Docker — только по правилам входящих»",
+                          {"container": x["container"], "port": x["port"]})
+        if new or len(seen) > 500:
+            self.db.kv_set("fw_docker_seen", sorted({f"{x['container']}:{x['port']}/{x['proto']}" for x in pubs}
+                                                    | (seen if len(seen) <= 500 else set())))
+        return new
 
     def outbound(self, start: float, end: float, limit: int = 50) -> Dict[str, Any]:
         """Куда ходит сервер: по портам, по программам, по адресам; что разрешают правила исходящих."""

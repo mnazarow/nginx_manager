@@ -2,8 +2,9 @@
 
 Каждый сервер отдаёт сводку применённой конфигурации (/sync/summary): по сайту — хеши его разделов (номера
 сертификатов, свои у каждого сервера, не учитываются — вместо них домены и срок сертификата), по потокам, защите
-и общим настройкам — хеши по полям. Сайты сопоставляются по доменам, потоки — по внешнему порту: номера записей
-на серверах разные. Содержимое настроек (адреса бэкендов, пароли, ключи) не передаётся — только хеши.
+и общим настройкам — хеши по полям, по сетевой защите — поля и поштучно правила брандмауэра, jail'ы и фильтры.
+Сайты сопоставляются по доменам, потоки — по внешнему порту: номера записей на серверах разные. Содержимое
+настроек (адреса бэкендов, пароли, ключи) не передаётся — только хеши.
 """
 from __future__ import annotations
 
@@ -59,10 +60,14 @@ def summary(app) -> Dict[str, Any]:
     for k in ("custom_rules", "rate_rules"):
         prot[k] = [{**r, "sites": sorted(keys.get(i, f"#{i}") for i in r.get("sites") or [])} for r in prot.get(k) or []]
     last = app.nginx.last_applied() or {}
+    netsec = None
+    if getattr(app, "firewall", None) is not None:
+        from ..netsec import portable
+        netsec = portable.summary(app)
     return {"format": FORMAT, "me": app.peers.origin(), "version": VERSION, "config_version": last.get("id"),
             "applied_at": last.get("created_at"), "at": time.time(), "sites": sites, "streams": streams,
             "global": _sections(state.glob.model_dump(mode="json"), SKIP_GLOBAL),
-            "protection": _sections(prot, SKIP_PROTECTION), "trusted": trusted}
+            "protection": _sections(prot, SKIP_PROTECTION), "trusted": trusted, "netsec": netsec}
 
 
 def _label(model, key: str) -> str:
@@ -111,11 +116,13 @@ def diff(mine: Dict[str, Any], theirs: Dict[str, Any]) -> Dict[str, Any]:
            "peer": {**(theirs.get("me") or {}), "version": theirs.get("version"),
                     "config_version": theirs.get("config_version"), "applied_at": theirs.get("applied_at")},
            "me": {**(mine.get("me") or {}), "version": mine.get("version"), "config_version": mine.get("config_version")}}
+    from ..netsec import portable
+    out["netsec"] = portable.diff(mine.get("netsec") or {}, theirs.get("netsec"))
     s = out["sites"]
     st = out["streams"]
     out["total"] = (len(s["only_here"]) + len(s["only_there"]) + len(s["changed"]) + len(st["only_here"])
                     + len(st["only_there"]) + len(st["changed"]) + len(out["global"]) + len(out["protection"])
-                    + len(out["trusted"]["only_here"]) + len(out["trusted"]["only_there"]))
+                    + len(out["trusted"]["only_here"]) + len(out["trusted"]["only_there"]) + out["netsec"]["total"])
     return out
 
 

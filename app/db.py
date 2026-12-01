@@ -477,6 +477,26 @@ SCHEMA: List[str] = [
         PRIMARY KEY (ts, dst, dport, proto, process)
     );
     """,
+    # ---- v16: версии правил брандмауэра, отчёты об обновлении правил IDS, файлы в трафике -----------------------
+    """
+    CREATE TABLE IF NOT EXISTS fw_versions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, user TEXT NOT NULL DEFAULT '',
+        note TEXT NOT NULL DEFAULT '', hash TEXT NOT NULL DEFAULT '', cfg TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS ids_updates (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, user TEXT NOT NULL DEFAULT '',
+        report TEXT NOT NULL DEFAULT '{}'
+    );
+    CREATE TABLE IF NOT EXISTS ids_files (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, sha256 TEXT NOT NULL, md5 TEXT NOT NULL DEFAULT '',
+        filename TEXT NOT NULL DEFAULT '', size INTEGER NOT NULL DEFAULT 0, magic TEXT NOT NULL DEFAULT '',
+        app_proto TEXT NOT NULL DEFAULT '', src_ip TEXT NOT NULL DEFAULT '', dst_ip TEXT NOT NULL DEFAULT '',
+        host TEXT NOT NULL DEFAULT '', direction TEXT NOT NULL DEFAULT '', verdict TEXT NOT NULL DEFAULT '',
+        source TEXT NOT NULL DEFAULT '', signature TEXT NOT NULL DEFAULT ''
+    );
+    CREATE INDEX IF NOT EXISTS ids_files_ts ON ids_files(ts);
+    CREATE INDEX IF NOT EXISTS ids_files_sha ON ids_files(sha256);
+    """,
 ]
 
 

@@ -132,6 +132,18 @@ def test_compare_tick_events(client, monkeypatch):
     res.update(total=0, sites=dict(empty))
     nm.peers.compare_tick(force=True)
     assert "совпадает" in events()[-1]
+    # различается только сетевая защита — тоже событие, и тоже без повтора
+    nothing = {"only_here": [], "only_there": [], "changed": []}
+    res["netsec"] = {"firewall": {"fields": [], "rules": {**nothing, "only_here": ["SSH из офиса"]}, "order": False},
+                     "fail2ban": {"fields": [], "jails": nothing, "filters": nothing},
+                     "ids": {"fields": [], "local_rules": False}, "total": 1}
+    res["total"] = 1
+    nm.peers.compare_tick(force=True)
+    nm.peers.compare_tick(force=True)
+    assert "сетевая защита: различий 1" in events()[-1] and sum("сетевая защита" in e for e in events()) == 1
+    res["netsec"]["ids"]["local_rules"], res["netsec"]["total"], res["total"] = True, 2, 2
+    nm.peers.compare_tick(force=True)
+    assert "сетевая защита: различий 2" in events()[-1]
     monkeypatch.setattr(CMP, "compare", lambda app, peer: {"ok": False, "error": "нет связи"})
     nm.peers.compare_tick(force=True)
     nm.peers.compare_tick(force=True)

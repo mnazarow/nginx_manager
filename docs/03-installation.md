@@ -95,7 +95,9 @@ tools/install_test.sh debian:12                                    # устан�
 tools/install_test.sh ubuntu:24.04 nginx-manager-2.3.0.tar.gz      # старая версия → сайт → обновление → удаление
 ```
 
-За прокси с перехватом TLS передайте его сертификат: `NM_TEST_CA=/path/proxy-ca.crt tools/install_test.sh …`.
+За прокси с перехватом TLS передайте его сертификат: `NM_TEST_CA=/path/proxy-ca.crt tools/install_test.sh …`; если
+прокси слушает `127.0.0.1` хоста — `NM_TEST_DOCKER_ARGS="--network host"` (контейнер в сети хоста: порты 80, 443 и
+8088 хоста должны быть свободны).
 Эмуляция другой ОС на образе Ubuntu (`NM_TEST_IMAGE`, по умолчанию `nm-test/noble:prep`):
 `tools/install_test.sh --emulate rocky:9` (варианты: `debian:12`, `debian:13`, `rocky:9`, `rocky:10`,
 `almalinux:9`, `almalinux:10`, `rhel:9`, `ol:9`, `centos-stream:10`).
@@ -104,9 +106,9 @@ tools/install_test.sh ubuntu:24.04 nginx-manager-2.3.0.tar.gz      # стара�
 
 ```bash
 # 1. Скопируйте архив на сервер и распакуйте
-scp nginx-manager-2.14.0.tar.gz root@server:/root/
+scp nginx-manager-2.15.0.tar.gz root@server:/root/
 ssh root@server
-tar xzf nginx-manager-2.14.0.tar.gz && cd nginx-manager-2.14.0
+tar xzf nginx-manager-2.15.0.tar.gz && cd nginx-manager-2.15.0
 
 # 2. Запустите установку
 sudo ./install.sh
@@ -250,10 +252,10 @@ sudo ./install.sh --wheels /root/nginx-manager/wheels
 ## Обновление
 
 ```bash
-tar xzf nginx-manager-2.14.0.tar.gz
-sudo ./nginx-manager-2.14.0/update.sh --yes
+tar xzf nginx-manager-2.15.0.tar.gz
+sudo ./nginx-manager-2.15.0/update.sh --yes
 # или из архива напрямую:
-sudo /opt/nginx-manager/update.sh --archive /root/nginx-manager-2.14.0.tar.gz
+sudo /opt/nginx-manager/update.sh --archive /root/nginx-manager-2.15.0.tar.gz
 ```
 
 Порядок работы `update.sh`:

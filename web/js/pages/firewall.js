@@ -274,6 +274,7 @@ async function rules(view, ctx) {
         if (!fresh.length) { toast('Все слушающие порты уже разрешены', 'info'); return; }
         cfg.rules.push(...fresh); markDirty(); draw(); toast(`Добавлено правил: ${fresh.length}`, 'good');
       } }, icon('list'), 'Разрешить слушающие порты'),
+      h('button', { class: 'btn sm', onclick: () => versionsDialog(ctx) }, icon('history'), 'История применений'),
       h('span', { style: { flex: 1 } }), status,
       ro ? null : h('button', { class: 'btn sm', onclick: async () => { await saveCfg(ctx); dirty = false; mount(status, badge('сохранено', 'good')); } }, 'Сохранить'),
       ro ? null : h('button', { class: 'btn sm primary', onclick: () => applyDialog(ctx) }, icon('check'), 'Сохранить и применить')),
@@ -489,6 +490,42 @@ async function connections(view) {
   mount(view, h('div', { class: 'toolbar' }, h('button', { class: 'btn sm', onclick: () => { mount(box, loading()); load(); } }, icon('refresh'), 'Обновить'),
     h('span', { class: 'muted small' }, 'Снимок установленных соединений (ss); соединение с адреса, который сейчас блокируется, уже установлено раньше')), box);
   load();
+}
+
+// ---------------------------------------------------------------- история применённых правил
+async function versionsDialog(ctx) {
+  const body = h('div', {}, loading());
+  const m = modal({ title: 'История применений правил', size: 'lg', body, footer: [h('button', { class: 'btn', onclick: () => m.close() }, 'Закрыть')] });
+  const list = await api('/firewall/versions');
+  const detail = h('div', { class: 'mt' });
+  const show = async (v) => {
+    const d = await api(`/firewall/versions/${v.id}`);
+    const x = d.diff;
+    const li = (title, xs, kind) => xs.length ? h('div', { class: 'small mb' }, h('b', {}, title + ': '), h('span', { class: kind }, xs.join(', '))) : null;
+    mount(detail, card(`Версия №${v.id} от ${fmtDate(v.ts)}`,
+      h('div', {},
+        h('p', { class: 'small muted' }, 'Чем версия отличается от сохранённых сейчас настроек:'),
+        x.removed.length + x.added.length + x.changed.length + x.fields.length || x.order ? [
+          li('Правила, которых сейчас нет (вернутся)', x.removed, 'good-text'),
+          li('Правила, которых в версии не было (исчезнут)', x.added, 'bad-text'),
+          li('Правила, изменённые после версии', x.changed, ''),
+          x.order ? h('div', { class: 'small mb' }, 'Порядок правил был другим') : null,
+          li('Настройки', x.fields, '')] : h('p', { class: 'small good-text' }, 'Совпадает с сохранёнными настройками'),
+        h('div', { class: 'small muted mb' }, d.settings.rules.map(r => r.name || r.ports || r.id).join(' · ')),
+        can('admin') && !v.current ? h('button', { class: 'btn primary sm', onclick: async () => {
+          if (!await confirmDlg(`Вернуть правила версии №${v.id}? Применятся с подтверждением: если доступ пропадёт, вернутся нынешние.`, { ok: 'Вернуть' })) return;
+          try { await api(`/firewall/versions/${v.id}/restore`, { method: 'POST' }); m.close(); toast('Версия применена — подтвердите её', 'warn'); go('rules'); }
+          catch { /* ошибку показал api() */ }
+        } }, icon('history'), 'Вернуть эту версию') : null), { cls: 'mt' }));
+  };
+  mount(body, list.length ? table([
+    { title: '№', render: (v) => String(v.id) },
+    { title: 'Когда', render: (v) => h('span', { title: fmtDate(v.ts) }, fmtAgo(v.ts)) },
+    { title: 'Кто', render: (v) => h('span', { class: 'small' }, v.user, v.note ? h('div', { class: 'muted' }, v.note) : null) },
+    { title: 'Правил', num: true, render: (v) => fmtInt(v.rules) },
+    { title: '', srTitle: 'Состояние', render: (v) => v.current ? badge('действует', 'good') : v.enabled ? '' : badge('выключен', '') },
+    { title: '', srTitle: 'Действия', render: (v) => h('button', { class: 'btn sm', onclick: () => show(v) }, 'Разница') },
+  ], list) : empty('Истории пока нет', 'Версия записывается при каждом применении — после подтверждения', null, 'history'), detail);
 }
 
 // ---------------------------------------------------------------- Docker: опубликованные порты контейнеров

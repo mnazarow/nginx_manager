@@ -6,6 +6,7 @@ python3 tools/screenshots.py --url http://127.0.0.1:8088 --user admin --password
 """
 import argparse
 import asyncio
+import os
 import sys
 
 PAGES = [
@@ -57,14 +58,17 @@ SCROLL = {"protection-intel": ("#/protection?tab=threats", "Обмен данн�
           "protection-tech": ("#/protection?tab=vulns", "Технологии ваших сайтов", 3500),
           "protection-networks": ("#/protection?tab=analytics&hours=168", "Известные уязвимости", 3500),
           "geo-databases": ("#/bans?tab=countries", "Базы GeoIP", 3000),
-          "system-os": ("#/system", "Сборка nginx", 4000)}
+          "system-os": ("#/system", "Сборка nginx", 4000),
+          "ids-files": ("#/ids?tab=traffic", "Файлы в трафике", 3500),
+          "ids-updates": ("#/ids?tab=sources", "Что изменилось при обновлениях", 3000)}
 SCENES = {"protection-ip", "protection-rule", "protection-ratelimit", "protection-vuln", "protection-ip-network",
           "alerts-channels", "protection-vuln-installed", "protection-tech-wp", "trusted", "site-ip-access",
           "site-ip-denials", "ip-temp-access", "peers-transfer", "ip-link", "site-ip-links",
           *SCROLL, "geo-site", "sites-bulk", "backup-s3", "backup-restore", "backup-settings-restore",
           "site-ip-lists", "ip-bulk-file", "peers-compare", "backup-restore-sites", "trusted-lists",
           "backup-second-storage", "backup-restore-preview", "firewall-rule", "firewall-apply", "netsec-ip", "ids-alert",
-          "ids-rule", "fail2ban-test", "ids-profiles"}  # снимки с действиями: --only geo-site,sites-bulk или --extras
+          "ids-rule", "fail2ban-test", "ids-profiles", "firewall-versions", "ids-update-report",
+          "peers-compare-netsec", "knock"}  # снимки с действиями: --only geo-site,sites-bulk или --extras
 
 
 async def main(a):
@@ -97,16 +101,16 @@ async def main(a):
                                        "document.head.appendChild(s); });")
         only = set(a.only.split(",")) if a.only else None
         for name, hash_, wait in PAGES:
-            if (only and name not in only) or a.only == "none":
+            if (only and name not in only) or a.only == "none" or a.extras_only:
                 continue
             await page.goto(f"{a.url}/{hash_}")
             await page.wait_for_timeout(wait)
             before = len(errors)
             await page.screenshot(path=f"{a.out}/{name}.png", full_page=a.full)
             print(f"{name}: ok" + (f" ({len(errors) - before} ошибок)" if len(errors) > before else ""), flush=True)
-        if a.extras or (only and only & SCENES):
+        if not a.extras_only and (a.extras or (only and only & SCENES)):
             await scenes(page, a, None if a.extras else only)
-        if a.extras:
+        if a.extras or a.extras_only:
             await extras(page, a)
         await browser.close()
     if errors:
@@ -311,16 +315,26 @@ async def scenes(page, a, only):
         await page.screenshot(path=f"{a.out}/peers-transfer.png")
         await page.keyboard.press("Escape")
         print("peers-transfer: ok")
-    if not only or "peers-compare" in only:
+    if not only or only & {"peers-compare", "peers-compare-netsec"}:
         # окно «Сравнение с сервером»: расхождения применённой конфигурации
         await page.goto(f"{a.url}/#/bans?tab=peers")
         await page.wait_for_timeout(2500)
-        await page.locator("table.t button", has_text="Сравнить").first.click()
+        # сервер стенда, который отвечает (если такого нет — первый в списке)
+        row = page.locator("table.t tbody tr", has_text="стенд")
+        target = row if await row.count() else page.locator("table.t tbody tr")
+        await target.first.locator("button", has_text="Сравнить").click()
         await page.wait_for_selector(".modal h3.sub-h", timeout=20000)
         await page.wait_for_timeout(600)
         await page.screenshot(path=f"{a.out}/peers-compare.png")
-        await page.keyboard.press("Escape")
         print("peers-compare: ok")
+        if not only or "peers-compare-netsec" in only:
+            # то же окно ниже: расхождения сетевой защиты и кнопки «Отправить туда» / «Забрать сюда»
+            await page.evaluate("""() => { const h = [...document.querySelectorAll('.modal h3.sub-h')]
+                .find(x => x.textContent.startsWith('Сетевая защита')); if (h) h.scrollIntoView({block: 'start'}); }""")
+            await page.wait_for_timeout(500)
+            await page.screenshot(path=f"{a.out}/peers-compare-netsec.png")
+            print("peers-compare-netsec: ok")
+        await page.keyboard.press("Escape")
     if not only or "protection-tech-wp" in only:
         # окно уязвимостей плагина WordPress из карточки «Технологии ваших сайтов»
         await page.goto(f"{a.url}/#/protection?tab=vulns")
@@ -451,6 +465,26 @@ async def netsec_scenes(page, a, only):
         await page.wait_for_selector(".modal details", timeout=20000)
         await page.click(".modal details summary")
         await modal_shot("firewall-apply", ".modal details[open]")
+    if not only or "firewall-versions" in only:
+        # «История применений»: версии правил и разница с сохранёнными настройками
+        await page.goto(f"{a.url}/#/firewall?tab=rules")
+        await page.wait_for_timeout(2000)
+        await page.locator("button", has_text="История применений").click()
+        await page.wait_for_selector(".modal table.t tbody tr", timeout=15000)
+        await page.locator(".modal table.t tbody tr").last.locator("button", has_text="Разница").click()
+        await modal_shot("firewall-versions", ".modal .card h2")
+    if not only or "ids-update-report" in only:
+        # отчёт об обновлении правил: новые, изменённые, проверка на записанном трафике
+        await page.goto(f"{a.url}/#/ids?tab=sources")
+        await page.wait_for_timeout(2500)
+        await page.locator("button", has_text="Подробно").first.click()
+        await modal_shot("ids-update-report", ".modal .card")
+    if (not only or "knock" in only) and os.environ.get("NM_KNOCK_TOKEN"):
+        # страница одноразовой ссылки /open из Telegram (токен выдаёт бот; для снимка — NM_KNOCK_TOKEN)
+        await page.goto(f"{a.url}/knock/{os.environ['NM_KNOCK_TOKEN']}")
+        await page.wait_for_timeout(800)
+        await page.screenshot(path=f"{a.out}/knock.png")
+        print("knock: ok")
     if not only or "netsec-ip" in only:
         await page.goto(f"{a.url}/#/ids?tab=analytics")
         await page.wait_for_timeout(3000)
@@ -662,5 +696,6 @@ if __name__ == "__main__":
     ap.add_argument("--full", action="store_true")
     ap.add_argument("--only", default="")
     ap.add_argument("--extras", action="store_true", help="снимки диалогов и тёмной темы")
+    ap.add_argument("--extras-only", action="store_true", help="только снимки диалогов и тёмной темы (без страниц и сцен)")
     ap.add_argument("--toasts", action="store_true", help="не скрывать всплывающие уведомления")
     sys.exit(asyncio.run(main(ap.parse_args())))

@@ -1,14 +1,16 @@
 """Точка входа веб-сервиса Nginx Manager."""
 from __future__ import annotations
 
+import json
 import logging
 import os
 import sys
+import time
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import ValidationError
 
@@ -132,6 +134,43 @@ def create_app() -> FastAPI:
     async def healthz(request: Request):
         nm = request.app.state.nm
         return {"ok": True, "version": VERSION, "nginx": nm.nginx.is_running(), "started": nm.started}
+
+    def knock_page(title: str, body: str, form: str = "") -> HTMLResponse:
+        import html as _h
+        return HTMLResponse(
+            "<!doctype html><html lang=ru><head><meta charset=utf-8><meta name=viewport "
+            "content='width=device-width,initial-scale=1'><title>Nginx Manager</title></head>"
+            "<body style='font:16px/1.5 system-ui,sans-serif;max-width:520px;margin:48px auto;padding:0 16px;"
+            "color:#111'><h1 style='font-size:22px'>" + _h.escape(title) + "</h1><p>" + _h.escape(body) + "</p>"
+            + form + "</body></html>", headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
+
+    @app.get("/knock/{token}", include_in_schema=False)
+    async def knock_get(token: str, request: Request):
+        """Одноразовая ссылка из Telegram (/open): показать, какой порт и кому откроется."""
+        nm = request.app.state.nm
+        k = nm.firewall.knock_info(token)
+        if not k:
+            return knock_page("Ссылка недействительна", "Ссылка устарела или уже использована — запросите новую "
+                                                         "командой /open в Telegram.")
+        ip = nm.auth.client_ip(request)
+        return knock_page(f"Открыть порт {k['ports']}/{k['proto']}?",
+                          f"Порт откроется для вашего адреса {ip} на {k['hours']:g} ч (запросил {k['who']}).",
+                          "<form method=post><button style='font-size:16px;padding:10px 18px'>Открыть</button></form>")
+
+    @app.post("/knock/{token}", include_in_schema=False)
+    async def knock_post(token: str, request: Request):
+        nm = request.app.state.nm
+        ip = nm.auth.client_ip(request)
+        try:
+            r = await nm.firewall.knock_use(token, ip)
+        except ValueError as e:
+            return knock_page("Не открыто", str(e))
+        nm.db.execute("INSERT INTO audit_log(ts, username, ip, action, target, details) VALUES(?,?,?,?,?,?)",
+                      (time.time(), "ссылка из Telegram", ip, "firewall_knock", f"{r['ports']}/{r['proto']}",
+                       json.dumps(r, ensure_ascii=False)))
+        until = time.strftime("%d.%m %H:%M", time.localtime(r["until"]))
+        return knock_page("Порт открыт", f"Порт {r['ports']}/{r['proto']} открыт для {r['ip']} до {until} "
+                                         "(время сервера). Правило удалится само.")
 
     @app.get("/metrics", include_in_schema=False)
     async def metrics(request: Request):

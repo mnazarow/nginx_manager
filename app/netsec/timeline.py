@@ -1,65 +1,23 @@
-"""Единая хронология адреса по всем уровням защиты и общая оценка угрозы.
+"""Единая хронология адреса по всем уровням защиты и общая оценка угрозы (netsec.threat).
 
 Уровни: брандмауэр (отброшенные пакеты, ловушки), fail2ban (баны), IDS/IPS (срабатывания правил), фильтр запросов
 сайтов (атаки на веб) и блокировки панели. Пакеты, срабатывания и атаки сводятся по часам, баны и события — как есть.
 """
 from __future__ import annotations
 
-import math
 import time
 from typing import Any, Dict, List
 
+from .threat import HONEY_TAGS, PROBE_TAGS  # noqa: F401 — прежние имена модуля
+
 LAYER_TITLES = {"firewall": "Брандмауэр", "fail2ban": "fail2ban", "ids": "IDS/IPS", "web": "Фильтр запросов",
                 "ban": "Блокировки панели"}
-HONEY_TAGS = ("honey", "honeyhit")
-PROBE_TAGS = ("policy", "honey", "honeyhit", "docker")
 
 
-def score(fw: List[Dict[str, Any]], f2b: List[Dict[str, Any]], ids: List[Dict[str, Any]], web: Dict[str, Any],
-          banned: bool, trusted: bool) -> Dict[str, Any]:
-    """Оценка угрозы 0–100 и из чего она сложилась (по слагаемым, чтобы было видно, за что)."""
-    parts: List[Dict[str, Any]] = []
-
-    def add(points: float, text: str) -> None:
-        p = int(round(points))
-        if p > 0:
-            parts.append({"points": p, "text": text})
-    if trusted:
-        return {"score": 0, "level": "trusted", "parts": [{"points": 0, "text": "адрес в доверенных"}]}
-    drops = sum(r["n"] for r in fw)
-    # перебор портов — только по отказам политики, ловушек и запрещающих правил: у уже заблокированного адреса
-    # отбрасываются и ответы на запросы сервера (порт назначения там — случайный порт сервера)
-    ports = {r["dport"] for r in fw if r.get("dport") and (r["tag"] in PROBE_TAGS or r["tag"].startswith("r_"))}
-    honey = sum(r["n"] for r in fw if r["tag"] in HONEY_TAGS)
-    if honey:
-        add(20, f"стучался в порты-ловушки ({honey})")
-    if len(ports) >= 3:
-        add(min(20, len(ports) * 1.5), f"перебирал закрытые порты: {len(ports)}")
-    if drops:
-        add(min(10, 3 * math.log10(drops + 1)), f"отброшено пакетов: {drops}")
-    if f2b:
-        jails = sorted({r["jail"] for r in f2b})
-        add(min(25, 10 * len(f2b)), f"банов fail2ban: {len(f2b)} ({', '.join(jails[:3])})")
-    sev1 = sum(r["n"] for r in ids if r["severity"] == 1)
-    sev2 = sum(r["n"] for r in ids if r["severity"] == 2)
-    if sev1:
-        add(25 + min(10, 4 * math.log10(sev1 + 1)), f"серьёзных срабатываний IDS/IPS: {sev1}")
-    elif sev2:
-        add(10 + min(5, 2 * math.log10(sev2 + 1)), f"срабатываний IDS/IPS средней важности: {sev2}")
-    elif ids:
-        add(3, "информационные срабатывания IDS/IPS")
-    if web.get("n"):
-        add(min(20, 7 * math.log10(web["n"] + 1)), f"атак на сайты: {web['n']}")
-        if (web.get("rules") or 0) >= 3:
-            add(min(10, web["rules"] * 2), f"разных правил фильтра: {web['rules']} (сканирование)")
-    layers = sum(bool(x) for x in (fw, f2b, ids, web.get("n")))
-    if layers >= 2:
-        add(5 * (layers - 1), f"замечен на {layers} уровнях защиты")
-    if banned:
-        add(5, "сейчас заблокирован")
-    total = min(100, sum(p["points"] for p in parts))
-    level = "high" if total >= 70 else "medium" if total >= 40 else "low" if total else "none"
-    return {"score": total, "level": level, "parts": sorted(parts, key=lambda x: -x["points"])}
+def score(fw, f2b, ids, web, banned: bool, trusted: bool) -> Dict[str, Any]:
+    """Общая оценка угрозы (netsec.threat.score) — оставлено для совместимости."""
+    from .threat import score as _score
+    return _score(web, fw, f2b, ids, banned=banned, trusted=trusted)
 
 
 def build(app, ip: str, days: int = 7, limit: int = 400) -> Dict[str, Any]:
@@ -101,8 +59,8 @@ def build(app, ip: str, days: int = 7, limit: int = 400) -> Dict[str, Any]:
         items.append({"ts": r["t"], "layer": "web", "n": r["n"], "severity": 2 if r["action"] == "blocked" else 3,
                       "title": f"{title}: {act} {r['n']}", "detail": f"{r['host'] or ''}{(r['uri'] or '')[:120]}",
                       "hour": True})
-    web = db.one("SELECT COUNT(*) n, COUNT(DISTINCT kind || rule) rules FROM attack_log WHERE ip=? AND ts>=? AND "
-                 "test=0", (ip, since)) or {}
+    from .threat import web_summary
+    web = web_summary(db, ip, since)
     for r in db.query("SELECT ts, level, source, message FROM events WHERE ts>=? AND source IN ('bans','fail2ban','ids',"
                       "'firewall','protection') AND instr(message, ?)>0 ORDER BY ts DESC LIMIT 200", (since, ip)):
         if r["source"] in ("fail2ban",) and r["message"].startswith("Fail2ban: ") and " забанен в " in r["message"]:
@@ -123,8 +81,11 @@ def build(app, ip: str, days: int = 7, limit: int = 400) -> Dict[str, Any]:
     fw_sum = db.query("SELECT tag, dport, SUM(n) n FROM fw_drop_minute WHERE src=? AND ts>=? GROUP BY tag, dport",
                       (ip, since))
     f2b = db.query("SELECT jail FROM f2b_bans WHERE ip=? AND ts>=?", (ip, since))
-    ids = db.query("SELECT severity, COUNT(*) n FROM ids_alerts WHERE (src_ip=? OR dst_ip=?) AND ts>=? GROUP BY "
-                   "severity", (ip, ip, since))
+    ids = db.query("SELECT severity, SUM(n) n FROM ids_src_minute WHERE ip=? AND ts>=? GROUP BY severity",
+                   (ip, int(since)))
+    if not ids:  # поминутная сводка могла ещё не записаться — по журналу срабатываний
+        ids = db.query("SELECT severity, COUNT(*) n FROM ids_alerts WHERE (src_ip=? OR dst_ip=?) AND ts>=? GROUP BY "
+                       "severity", (ip, ip, since))
     trusted = bool(app.bans.trusted_entry(ip)) if getattr(app, "bans", None) else False
     sc = score(fw_sum, f2b, ids, web, bool(ban), trusted)
     first = min((x["ts"] for x in items), default=None)

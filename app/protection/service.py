@@ -596,6 +596,11 @@ class ProtectionAnalytics:
             r["tools"] = [TOOL_TITLES.get(k, k) for k, _ in uas.get(r["ip"], Counter()).most_common(4)]
             r["banned"] = r["ip"] in banned
             r["score"] = self.score_ip(r)
+        try:  # общая оценка угрозы: с брандмауэром, fail2ban и IDS/IPS
+            from ..netsec.threat import enrich
+            enrich(self.db, rows, since)
+        except Exception:  # noqa: BLE001
+            log.exception("оценка угрозы")
         m = re.match(r"^AS(\d+)$", q.strip(), re.I) if q else None
         if m:  # поиск по сети провайдера: «AS14061»
             rows = [r for r in rows if r["asn"] == int(m.group(1))]
@@ -603,18 +608,10 @@ class ProtectionAnalytics:
 
     @staticmethod
     def score_ip(r: Dict[str, Any]) -> int:
-        """Оценка угрозы 0–100: объём, разнообразие правил (сканирование), разные сайты, инструменты атаки."""
-        import math
-        sc = min(35, round(12 * math.log2((r.get("n") or 0) + 1))) + min(20, (r.get("rules") or 0) * 5) + \
-            min(10, max(0, (r.get("sites") or 1) - 1) * 5)
-        tool = r.get("tool")
-        if tool in ATTACK_TOOLS:
-            sc += 30
-        elif tool not in ("browser", "other", "bot"):
-            sc += 15
-        if "honeypot" in (r.get("kinds") or ""):
-            sc += 15
-        return min(100, sc)
+        """Оценка угрозы по атакам на сайты 0–100 (объём, разнообразие правил, разные сайты, инструмент, ловушки);
+        общая оценка с брандмауэром, fail2ban и IDS/IPS — netsec.threat.score."""
+        from ..netsec.threat import web_points
+        return web_points(r)
 
     def _banned(self) -> set:
         try:
@@ -676,10 +673,18 @@ class ProtectionAnalytics:
              "rules": rules, "sites": sites, "uas": uas, "paths": paths, "events": events, "traffic": traffic,
              "ban": ban, "trusted": trusted, "feeds": feeds, "network": net,
              "network_db": bool(getattr(self.svc.app.stats.asn, "reader", None))}
-        r["score"] = self.score_ip({"n": summ.get("n", 0), "rules": summ.get("rules", 0), "sites": summ.get("sites", 0),
-                                    "tool": pick_tool(sum((Counter({classify_ua(u["ua"]): u["n"]}) for u in uas),
-                                                          Counter())),
-                                    "kinds": ",".join(x["kind"] for x in rules)})
+        web = {"n": summ.get("n", 0), "rules": summ.get("rules", 0), "sites": summ.get("sites", 0),
+               "tool": pick_tool(sum((Counter({classify_ua(u["ua"]): u["n"]}) for u in uas), Counter())),
+               "kinds": ",".join(x["kind"] for x in rules)}
+        web["tool_title"] = TOOL_TITLES.get(web["tool"], web["tool"])
+        r["score"] = self.score_ip(web)
+        try:  # общая оценка угрозы: с брандмауэром, fail2ban и IDS/IPS
+            from ..netsec.threat import netsec_signals, score
+            sig = netsec_signals(self.db, [ip], since).get(ip) or {"fw": [], "f2b": [], "ids": []}
+            th = score(web, sig["fw"], sig["f2b"], sig["ids"], banned=bool(ban), trusted=trusted)
+            r["score"], r["threat"] = th["score"], th["parts"]
+        except Exception:  # noqa: BLE001
+            log.exception("оценка угрозы")
         return r
 
     def insights(self, now: Optional[float] = None) -> List[tuple]:

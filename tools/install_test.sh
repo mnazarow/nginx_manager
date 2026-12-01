@@ -12,7 +12,8 @@
 #       пакетного менеджера, EPEL, имена пакетов, срок поддержки ОС), когда зеркала дистрибутива недоступны. Сами
 #       пакеты и сборка nginx при этом — Ubuntu; это не замена проверки на настоящей системе.
 #       Варианты: debian:12, debian:13, rocky:9, rocky:10, almalinux:9, almalinux:10, rhel:9, ol:9, centos-stream:10.
-# В контейнере нет systemd: панель запускается в фоне — так и задумано для проверки. Переменные https_proxy и
+# В контейнере нет systemd: панель запускается в фоне — так и задумано для проверки. NM_TEST_DOCKER_ARGS="--network host"
+# — если прокси слушает 127.0.0.1 хоста. Переменные https_proxy и
 # http_proxy передаются в контейнер, если заданы; NM_TEST_CA=файл.crt — сертификат прокси с перехватом TLS (будет
 # добавлен в доверенные в контейнере). Журнал — в stdout; код возврата 0, если все шаги прошли.
 set -u
@@ -148,5 +149,8 @@ grep -E "✓|!|      " /root/uninstall.log | head -12
 echo "ГОТОВО"
 EOF
 
+# NM_TEST_DOCKER_ARGS — дополнительные параметры docker run, например «--network host», когда прокси слушает
+# 127.0.0.1 хоста (порты 80, 443 и 8088 хоста тогда должны быть свободны)
+# shellcheck disable=SC2086
 docker run --rm ${https_proxy:+-e https_proxy="$https_proxy"} ${http_proxy:+-e http_proxy="$http_proxy"} \
-  -v "$WORK:/t" "$IMAGE" bash /t/run.sh
+  ${NM_TEST_DOCKER_ARGS:-} -v "$WORK:/t" "$IMAGE" bash /t/run.sh

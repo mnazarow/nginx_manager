@@ -295,6 +295,20 @@ class FirewallSettings(Model):
     watch_outbound: bool = F(True, label="Собирать исходящие соединения сервера", tab="log",
                              help="Раз в минуту — куда подключается сервер (адрес, порт, программа): вкладка "
                                   "«Исходящие» и составление правил для запрета исходящих по умолчанию")
+    notify_new_outbound: bool = F(True, label="Сообщать о новых адресатах веб-сервера", tab="log",
+                                  show={"watch_outbound": [True]},
+                                  help="Событие (и уведомление по правилам событий), когда веб-сервер, PHP или другое "
+                                       "приложение из списка впервые подключается к незнакомому адресу — частый "
+                                       "признак взлома сайта (веб-шелл, майнер, рассылка). Первые сутки сбора — "
+                                       "обучение, без событий")
+    outbound_watch: List[str] = F(factory=lambda: ["nginx", "php", "apache2", "httpd", "node", "uwsgi", "gunicorn",
+                                                   "java", "ruby", "perl", "www-data"],
+                                  label="Программы, за которыми следить", tab="log", adv=True,
+                                  show={"watch_outbound": [True], "notify_new_outbound": [True]},
+                                  help="Начало имени процесса (php — и php-fpm8.3, и php8.2)")
+    notify_docker_ports: bool = F(True, label="Сообщать о портах контейнеров, открытых всем", tab="log",
+                                  help="Событие, когда контейнер Docker публикует порт, открытый всему интернету "
+                                       "мимо правил брандмауэра (режим «Опубликованные порты Docker — доступны всем»)")
     log_dropped: bool = F(True, label="Записывать отброшенные пакеты", tab="log",
                           help="Нужно для журнала, аналитики и обнаружения сканирования. Не больше заданного числа "
                                "записей в секунду")
@@ -605,10 +619,45 @@ class IdsSettings(Model):
         factory=lambda: ["tls", "dns", "anomaly"], label="Дополнительные журналы EVE", tab="log",
         help="Кроме срабатываний и статистики. TLS, DNS и аномалии — для вкладки «Трафик»; HTTP и потоки (flow) "
              "на нагруженном сервере дают очень большой eve.json")
+    notify_dga: bool = F(True, label="Сообщать о доменах, похожих на сгенерированные", tab="log",
+                         help="Событие, когда сервер впервые запрашивает домен, похожий на сгенерированный алгоритмом "
+                              "(DGA, оценка 75 и выше): так вредоносы ищут свои серверы управления. Нужен журнал DNS")
     keep_days: int = F(30, label="Хранить события", unit="дней", ge=1, le=365, tab="log")
     eve_max_mb: int = F(256, label="Размер eve.json до ротации", unit="МБ", ge=16, le=20480, tab="log",
                         help="Панель следит за размером и ротирует файл сама, не дожидаясь суточного logrotate")
     eve_rotate: int = F(7, label="Хранить файлов eve.json", ge=1, le=90, tab="log", adv=True)
+    ja3_lists: List[str] = F(factory=lambda: ["https://sslbl.abuse.ch/blacklist/ja3_fingerprints.csv"],
+                             label="Списки отпечатков TLS вредоносов (JA3)", tab="rules", adv=True, ui="lines",
+                             help="CSV abuse.ch SSLBL или список хешей по одному на строку; обновляются вместе с "
+                                  "правилами. Совпадение — событие (без блокировки: в списках бывают ложные "
+                                  "совпадения). Пусто — не проверять")
+    hash_lists: List[str] = F(factory=lambda: ["https://threatfox.abuse.ch/export/csv/sha256/recent/"],
+                              label="Списки хешей файлов вредоносов (SHA-256)", tab="rules", adv=True, ui="lines",
+                              help="ThreatFox, MalwareBazaar (https://mb-api.abuse.ch/v2/files/exports/%(key)s/"
+                                   "recent.csv — с ключом abuse.ch) или список хешей. Файлы видны Suricata только без "
+                                   "шифрования: HTTP, SMTP, FTP, SMB. Нужен журнал «fileinfo»")
+    abusech_key: str = F("", label="Ключ abuse.ch (Auth-Key)", tab="rules", adv=True, ui="password",
+                         help="Для списков с %(key)s в адресе; бесплатно на auth.abuse.ch")
+    pcap_buffer_mb: int = F(0, label="Записывать трафик для проверки новых правил", unit="МБ", ge=0, le=20480,
+                            tab="rules", adv=True,
+                            help="Кольцевой буфер последнего трафика (pcap). После каждого обновления правил панель "
+                                 "прогоняет его через Suricata с новыми и изменёнными правилами и показывает, какие "
+                                 "из них сработали бы — до того, как они начнут блокировать. 0 — не записывать. "
+                                 "Проверка на время запускает второй экземпляр Suricata (память как у основного)")
+
+    @field_validator("ja3_lists", "hash_lists")
+    @classmethod
+    def _urls(cls, v):
+        out = []
+        for u in v or []:
+            u = str(u).strip()
+            if not u:
+                continue
+            if not re.match(r"^(https?|file)://\S+$", u):
+                raise V.ValidationError(f"Адрес списка: {u[:60]} — нужен http(s)://…")
+            if u not in out:
+                out.append(u)
+        return out[:20]
 
     @field_validator("interface")
     @classmethod

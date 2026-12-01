@@ -28,6 +28,9 @@ PROFILES = {
            b'<script src="/wp-content/plugins/elementor/assets/js/frontend.min.js?ver=6.4.2"></script>'
            b'<script src="/wp-content/plugins/wp-file-manager/js/fm.js?ver=6.4.2"></script></head><body>'),
 }
+# файлы для демонстрации проверки хешей: «счёт» с заголовком исполняемого файла Windows
+FILES = {"/files/invoice-2026-11.pdf.exe": b"MZ\x90\x00\x03" + bytes(range(256)) * 64,
+         "/files/price-list.pdf": b"%PDF-1.4\n% demo\n" + b"0123456789" * 300}
 # служебные адреса приложений — для углублённого определения технологий
 PROBED = {
     (9004, "/wp-json/"): (200, "", b'{"name":"Blog","namespaces":["oembed/1.0","wp/v2","wp-site-health/v1"]}'),
@@ -76,6 +79,8 @@ async def handle(reader, writer, port):
             if path in ("/", "/index.html") and port in PROFILES:
                 extra, head = PROFILES[port]
                 body = head + body + b"</body></html>"
+            if path in FILES:  # постоянное содержимое — одинаковый хеш (вкладка IDS/IPS «Файлы», списки хешей)
+                status, body = 200, FILES[path]
             if (port, path) in PROBED:
                 status, extra, body = PROBED[(port, path)]
             elif path.startswith(("/wp-json", "/wp-login", "/jenkins", "/wp-content/plugins/", "/wp-content/themes/", "/status.php", "/rest/applinks",
@@ -85,6 +90,8 @@ async def handle(reader, writer, port):
             reason = {200: "OK", 403: "Forbidden", 404: "Not Found", 500: "Internal Server Error",
                       502: "Bad Gateway", 503: "Service Unavailable"}[status]
             ctype = "application/json" if path.startswith("/api/") else "text/html; charset=utf-8"
+            if path in FILES:
+                ctype = "application/octet-stream"
             hdr = (f"HTTP/1.1 {status} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {len(body)}\r\n"
                    + (extra or f"X-Powered-By: demo/{port}\r\n")
                    + "Cache-Control: public, max-age=60\r\nConnection: keep-alive\r\n\r\n")

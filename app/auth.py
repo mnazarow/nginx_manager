@@ -19,6 +19,7 @@ _DUMMY_HASH = hash_password("nm-dummy-password-for-timing")
 ROLES = {"admin": 3, "operator": 2, "viewer": 1}
 ROLE_LABELS = {"admin": "Администратор", "operator": "Оператор", "viewer": "Наблюдатель"}
 COOKIE = "nm_session"
+SYNC_SCOPE = "sync"  # роль токена «синхронизация серверов»: права пользователя, но только для /api/sync/…
 
 
 def _h(token: str) -> str:
@@ -146,13 +147,17 @@ class AuthService:
         if not r or r["disabled"] or (r["texp"] and r["texp"] < time.time()):
             return None
         self.db.execute("UPDATE api_tokens SET last_used=? WHERE id=?", (time.time(), r["tid"]))
+        if r["trole"] == SYNC_SCOPE:
+            # токен другого сервера: права пользователя, но только для обмена между серверами (/api/sync/…)
+            r["scope"] = SYNC_SCOPE
+            return r
         # права токена — меньшее из роли токена и текущей роли пользователя (понизили пользователя — понизился и токен)
         if r["trole"] and ROLES.get(r["trole"], 0) < ROLES.get(r["role"], 0):
             r["role"] = r["trole"]
         return r
 
     def create_token(self, uid: int, name: str, days: int = 0, role: str = "") -> str:
-        if role and role not in ROLES:
+        if role and role not in ROLES and role != SYNC_SCOPE:
             raise ValueError("Неизвестная роль токена")
         token = "nm_" + secrets.token_urlsafe(32)
         self.db.execute("INSERT INTO api_tokens(user_id,name,token_hash,prefix,created_at,expires_at,role) "
@@ -207,6 +212,8 @@ def require(request: Request, role: str = "viewer") -> Dict[str, Any]:
         # защита от CSRF: браузер не отправит этот заголовок с чужого сайта без CORS
         if request.headers.get("x-nm-csrf") != "1":
             raise HTTPException(403, "CSRF-проверка не пройдена")
+    if user.get("scope") == SYNC_SCOPE and not request.url.path.startswith("/api/sync/"):
+        raise HTTPException(403, "Токен синхронизации действует только для обмена между серверами")
     if ROLES.get(user["role"], 0) < ROLES[role]:
         raise HTTPException(403, f"Недостаточно прав (нужна роль «{ROLE_LABELS[role]}»)")
     # политика входа проверяется на сервере, а не только в интерфейсе: пока не выполнена, можно смотреть,

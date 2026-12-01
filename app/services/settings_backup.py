@@ -46,7 +46,7 @@ SECTIONS: Dict[str, str] = {
     "alerts": "Оповещения: правила, каналы, тишина",
     "users": "Пользователи, 2FA и API-токены",
     "bans": "Ручные блокировки IP",
-    "netsec": "Брандмауэр, fail2ban и IDS/IPS (правила, jail, источники и выбор правил)",
+    "netsec": "Брандмауэр, fail2ban и IDS/IPS (правила, jail, свои фильтры, источники, выбор и свои правила)",
     "secrets": "Ключи проверки браузера и кнопок Telegram",
 }
 # таблицы разделов (строки копируются по общим столбцам — так копия старой версии восстанавливается в новой)
@@ -128,7 +128,30 @@ def collect(app, sections: Optional[List[str]] = None) -> Tuple[Dict[str, Any], 
                         files[rel] = p.read_bytes()
         summary["certificate_files"] = sum(1 for k in files if k.startswith("certs/"))
         summary["letsencrypt_files"] = sum(1 for k in files if k.startswith("letsencrypt/"))
+    if "netsec" in sections and getattr(app, "ids", None) is not None:
+        # свои правила IDS/IPS и свои фильтры fail2ban — файлы, а не настройки в базе
+        from ..netsec import ids as I
+        local = I.local_rules_path()
+        if local.is_file():
+            files["netsec/local.rules"] = local.read_bytes()
+        for name, text in app.fail2ban.custom_filters().items():
+            files[f"netsec/fail2ban/{name}.conf"] = text.encode()
+        summary["netsec_files"] = sum(1 for k in files if k.startswith("netsec/"))
     return data, files, summary
+
+
+def _restore_netsec_files(app, files: Dict[str, bytes], notes: List[str]) -> None:
+    from ..netsec import ids as I
+    from ..utils import atomic_write
+    blob = files.get("netsec/local.rules")
+    if blob is not None:
+        atomic_write(I.local_rules_path(), blob.decode("utf-8", "replace"), 0o644)
+    flt = {k[len("netsec/fail2ban/"):-len(".conf")]: v.decode("utf-8", "replace") for k, v in files.items()
+           if k.startswith("netsec/fail2ban/") and k.endswith(".conf")}
+    if flt:
+        done = app.fail2ban.restore_filters(flt)
+        if len(done) != len(flt):
+            notes.append(f"Свои фильтры fail2ban: восстановлено {len(done)} из {len(flt)}")
 
 
 def create(app, label: str = "manual", sections: Optional[List[str]] = None, password: str = "",
@@ -232,7 +255,7 @@ def read(path: Path, password: str = "") -> Tuple[Dict[str, Any], Dict[str, Any]
                     elif name == "settings.json":
                         data = json.loads(blob)
                         files[name] = blob
-                    elif name.startswith(("certs/", "letsencrypt/")):
+                    elif name.startswith(("certs/", "letsencrypt/", "netsec/")):
                         files[name] = blob
         except (tarfile.TarError, OSError, EOFError, zlib.error) as e:  # архив обрывается или повреждён внутри
             raise ValueError(f"Копия настроек повреждена (архив не читается до конца: {e})") from None
@@ -438,6 +461,11 @@ def restore(app, path: Path, sections: List[str], password: str = "", user: str 
                 d["ssl"] = ssl
                 c.execute("UPDATE sites SET data=? WHERE id=?", (json.dumps(d, ensure_ascii=False), sid))
                 notes.append(f"Сайт «{name}»: сертификата из копии нет на этом сервере — HTTPS выключен")
+    if "netsec" in sections:
+        try:
+            _restore_netsec_files(app, files, notes)
+        except Exception as e:  # noqa: BLE001
+            notes.append(f"Свои правила IDS/IPS и фильтры fail2ban не восстановлены: {e}")
     _after(app, sections, notes)
     db.event("info", "backup", f"Настройки восстановлены из копии {path.name}: "
              + ", ".join(SECTIONS[s].split(" (")[0] for s in sections), {"user": user, "notes": notes[:20]})

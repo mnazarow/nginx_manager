@@ -230,6 +230,43 @@ async def fw_external(request: Request, user=Depends(viewer)):
     return ext
 
 
+@router.get("/firewall/versions")
+async def fw_versions(request: Request, user=Depends(viewer)):
+    """История применённых (и подтверждённых) правил брандмауэра: кто, когда, сколько правил; current — действует."""
+    return await asyncio.to_thread(_nm(request).firewall.versions)
+
+
+@router.get("/firewall/versions/{vid}")
+async def fw_version(vid: int, request: Request, user=Depends(viewer)):
+    """Версия правил и чем она отличается от сохранённых сейчас настроек."""
+    nm = _nm(request)
+    try:
+        cfg = nm.firewall.version(vid)
+        d = await asyncio.to_thread(nm.firewall.version_diff, vid)
+    except ValueError as e:
+        raise HTTPException(404, str(e))
+    return {"settings": cfg.model_dump(), "diff": d}
+
+
+@router.post("/firewall/versions/{vid}/restore")
+async def fw_version_restore(vid: int, request: Request, user=Depends(admin)):
+    """Вернуть версию правил: применяется с подтверждением, как обычное применение."""
+    nm = _nm(request)
+    try:
+        cfg = nm.firewall.version(vid)
+    except ValueError as e:
+        raise HTTPException(404, str(e))
+    if nm.firewall.pending:
+        raise HTTPException(409, "Предыдущее применение ещё ждёт подтверждения")
+    try:
+        res = await nm.firewall.apply(cfg, user["username"], confirm=True)
+    except ValueError as e:
+        raise HTTPException(409, str(e))
+    nm.db.event("info", "firewall", f"Возвращена версия правил брандмауэра №{vid} ({user['username']})")
+    audit(request, user, "firewall_version_restore", str(vid))
+    return res
+
+
 @router.get("/firewall/outbound")
 async def fw_outbound(request: Request, frm: Optional[float] = Query(None, alias="from"),
                       to: Optional[float] = Query(None), user=Depends(viewer)):
@@ -497,7 +534,8 @@ async def ids_get(request: Request, user=Depends(viewer)):
     cfg = nm.ids.settings().model_dump()
     for s in cfg["sources"]:
         s["secret"] = "" if not s.get("secret") else "••••••"
-    return {"status": st, "settings": cfg}
+    cfg["abusech_key"] = "••••••" if cfg.get("abusech_key") else ""
+    return {"status": st, "settings": cfg, "reputation": await asyncio.to_thread(nm.ids.reputation.counts)}
 
 
 def _keep_secrets(nm, body: Dict[str, Any]) -> Dict[str, Any]:
@@ -505,6 +543,8 @@ def _keep_secrets(nm, body: Dict[str, Any]) -> Dict[str, Any]:
     for s in body.get("sources") or []:
         if s.get("secret") == "••••••":
             s["secret"] = old.get(s.get("id"), "")
+    if body.get("abusech_key") == "••••••":
+        body["abusech_key"] = nm.ids.settings().abusech_key
     return body
 
 
@@ -767,6 +807,21 @@ async def ids_stats(request: Request, frm: Optional[float] = Query(None, alias="
     return {"series": series, "tops": tops, "from": s, "to": e}
 
 
+@router.get("/ids/updates")
+async def ids_updates(request: Request, user=Depends(viewer)):
+    """Отчёты об обновлениях правил: сколько добавлено, изменено, удалено, стало блокировать, сработало бы на трафике."""
+    return await asyncio.to_thread(_nm(request).ids.update_reports)
+
+
+@router.get("/ids/updates/{rid}")
+async def ids_update_report(rid: int, request: Request, user=Depends(viewer)):
+    """Отчёт об обновлении правил: новые и изменённые правила, категории, CVE, проверка на записанном трафике."""
+    try:
+        return await asyncio.to_thread(_nm(request).ids.update_report_get, rid)
+    except ValueError as e:
+        raise HTTPException(404, str(e))
+
+
 @router.get("/ids/traffic")
 async def ids_traffic(request: Request, frm: Optional[float] = Query(None, alias="from"),
                       to: Optional[float] = Query(None), user=Depends(viewer)):
@@ -776,6 +831,16 @@ async def ids_traffic(request: Request, frm: Optional[float] = Query(None, alias
     nm = _nm(request)
     nm.ids.flush()
     return {**await asyncio.to_thread(nm.ids.traffic_report, s, e), "from": s, "to": e}
+
+
+@router.get("/ids/files")
+async def ids_files(request: Request, frm: Optional[float] = Query(None, alias="from"),
+                    to: Optional[float] = Query(None), user=Depends(viewer)):
+    """Файлы, которые Suricata увидела в трафике (журнал fileinfo с хешами), и совпадения со списками вредоносов."""
+    s, e = _period(frm, to)
+    nm = _nm(request)
+    nm.ids.flush()
+    return {**await asyncio.to_thread(nm.ids.files_report, s, e), "from": s, "to": e}
 
 
 @router.get("/ids/noise")
@@ -893,73 +958,50 @@ def _in(ip: str, net: str) -> bool:
 # =============================================================================
 #  Несколько серверов: приём сетевой защиты
 # =============================================================================
-FW_LOCAL = ("enabled", "engine", "ssh_ports", "anti_lockout", "confirm_seconds", "ipv6", "log_dropped", "log_rate", "docker_ports",
-            "log_days")
-F2B_LOCAL = ("managed", "banaction")
-IDS_LOCAL = ("enabled", "mode", "interface", "home_net", "ips_scope", "ips_ports", "queues", "fail_open", "runmode",
-             "detect_profile", "eve_max_mb", "eve_rotate")
-
-
-def _merge(model, incoming: Any, current, keep) -> Any:
-    if not isinstance(incoming, dict):
-        raise ValueError("нет настроек")
-    return model.model_validate({**incoming, **{k: getattr(current, k) for k in keep}})
-
-
 @router.post("/sync/netsec")
 async def sync_netsec(request: Request, body: Dict[str, Any] = Body(...), user=Depends(admin)):
-    """Принять сетевую защиту другого сервера: {origin, firewall, fail2ban, ids, local_rules}. Настройки, зависящие от
-    сервера, остаются свои; брандмауэр применяется с подтверждением (POST /sync/netsec/confirm)."""
+    """Принять сетевую защиту другого сервера: {origin, firewall, fail2ban, f2b_filters, ids, local_rules}. Настройки,
+    зависящие от сервера, остаются свои; брандмауэр применяется с подтверждением (POST /sync/netsec/confirm)."""
+    from ..netsec import portable
     nm = _nm(request)
     origin = body.get("origin") or {}
     if str(origin.get("id")) == nm.peers.origin()["id"]:
         raise HTTPException(400, "Это этот же сервер")
     who = f"сервер «{str(origin.get('name') or '')[:80]}»"
-    res: Dict[str, Any] = {}
-    # брандмауэр
-    try:
-        cur = nm.firewall.settings()
-        cfg = _merge(FirewallSettings, body.get("firewall"), cur, FW_LOCAL)
-        if cfg.enabled and not nm.firewall.pending:
-            r = await nm.firewall.apply(cfg, who, confirm=True)
-            res["firewall"] = {"applied": True, "pending": bool(r.get("confirm_by")), "rules": len(cfg.rules)}
-        else:
-            nm.firewall.save(cfg)
-            res["firewall"] = {"applied": False, "rules": len(cfg.rules),
-                               **({"error": "ждёт подтверждения прежнее применение"} if nm.firewall.pending else {})}
-    except Exception as e:  # noqa: BLE001
-        res["firewall"] = {"error": str(e)[:300]}
-    # fail2ban
-    try:
-        cur = nm.fail2ban.settings()
-        cfg = _merge(Fail2banSettings, body.get("fail2ban"), cur, F2B_LOCAL)
-        if cfg.managed and nm.fail2ban.installed():
-            await nm.fail2ban.apply(cfg, who)
-            res["fail2ban"] = {"applied": True, "jails": len(cfg.jails)}
-        else:
-            nm.fail2ban.save(cfg)
-            res["fail2ban"] = {"applied": False, "jails": len(cfg.jails)}
-    except Exception as e:  # noqa: BLE001
-        res["fail2ban"] = {"error": str(e)[:300]}
-    # IDS/IPS
-    try:
-        cur = nm.ids.settings()
-        cfg = _merge(IdsSettings, body.get("ids"), cur, IDS_LOCAL)
-        sources_changed = [s.model_dump() for s in cfg.sources] != [s.model_dump() for s in cur.sources]
-        nm.ids.save(cfg)
-        text = body.get("local_rules")
-        if isinstance(text, str):
-            await asyncio.to_thread(nm.ids.save_local_rules, text)
-        await asyncio.to_thread(nm.ids.write_threshold, cfg)
-        if cfg.enabled and nm.ids.installed():
-            nm.ids.rebuild_later(who) if not sources_changed else asyncio.get_running_loop().create_task(
-                nm.ids.update(user=who))
-        res["ids"] = {"saved": True, "rules_rebuild": bool(cfg.enabled), "sources_updated": sources_changed}
-    except Exception as e:  # noqa: BLE001
-        res["ids"] = {"error": str(e)[:300]}
-    nm.db.event("info", "firewall", f"Сетевая защита получена: {who}",
-                {k: v for k, v in res.items() if isinstance(v, dict)})
+    res = await portable.receive(nm, who, body)
     audit(request, user, "netsec_receive", str(origin.get("name") or ""), res)
+    return res
+
+
+@router.post("/sync/netsec/export")
+async def sync_netsec_export(request: Request, user=Depends(admin)):
+    """Отдать свою сетевую защиту другому серверу («Забрать сюда» в окне сравнения)."""
+    from ..netsec import portable
+    nm = _nm(request)
+    audit(request, user, "netsec_export", "")
+    return {"origin": nm.peers.origin(), **await asyncio.to_thread(portable.bundle, nm)}
+
+
+@router.post("/peers/{pid}/netsec/pull")
+async def peers_netsec_pull(pid: str, request: Request, user=Depends(admin)):
+    """Забрать сетевую защиту с другого сервера сюда. Брандмауэр (если включён здесь) применяется с подтверждением —
+    подтвердите в разделе «Брандмауэр», иначе правила вернутся сами."""
+    from ..netsec import portable
+    from ..services.peers import _err, call
+    nm = _nm(request)
+    peer = next((x for x in nm.panel().peers if x.id == pid), None)
+    if not peer:
+        raise HTTPException(404, "Сервер не найден")
+    try:
+        code, d = await asyncio.to_thread(call, peer, "POST", "/sync/netsec/export", {}, nm.panel().peers_verify_tls, 60)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(502, f"нет связи: {e}"[:300])
+    if code == 404 and not isinstance(d, dict):
+        raise HTTPException(400, "на сервере старая версия Nginx Manager — забрать сетевую защиту можно с версии 2.15")
+    if code != 200 or not isinstance(d, dict):
+        raise HTTPException(400, _err(code, d))
+    res = await portable.receive(nm, f"забрано с «{peer.name}» ({user['username']})", d)
+    audit(request, user, "netsec_pulled", peer.name, res)
     return res
 
 

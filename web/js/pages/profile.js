@@ -64,7 +64,7 @@ async function setup2fa(root) {
   setTimeout(() => code.focus(), 50);
 }
 
-const ROLE_NAMES = { viewer: 'Наблюдатель', operator: 'Оператор', admin: 'Администратор' };
+const ROLE_NAMES = { viewer: 'Наблюдатель', operator: 'Оператор', admin: 'Администратор', sync: 'Синхронизация серверов' };
 
 // Новый API-токен: назначение, права (не выше своих) и срок действия
 function tokenDialog(me, onDone) {
@@ -74,8 +74,9 @@ function tokenDialog(me, onDone) {
   const body = h('div', { class: 'col' },
     h('div', { class: 'field' }, h('label', {}, 'Назначение'), h('input', { type: 'text', placeholder: 'prometheus, ci-deploy…', oninput: (e) => { st.name = e.target.value; } })),
     h('div', { class: 'field' }, h('label', {}, 'Права'), h('select', { onchange: (e) => { st.role = e.target.value; } },
-      allowed.map(r => h('option', { value: r, selected: r === st.role }, ROLE_NAMES[r] + (r === 'viewer' ? ' — только чтение (мониторинг, Prometheus)' : r === 'operator' ? ' — сайты, применение, блокировки' : ' — всё')))),
-      h('div', { class: 'help' }, 'Если позже вашу роль понизят, токен тоже потеряет лишние права.')),
+      allowed.map(r => h('option', { value: r, selected: r === st.role }, ROLE_NAMES[r] + (r === 'viewer' ? ' — только чтение (мониторинг, Prometheus)' : r === 'operator' ? ' — сайты, применение, блокировки' : ' — всё'))),
+      me.role !== 'viewer' ? h('option', { value: 'sync' }, 'Синхронизация серверов — для другого сервера с Nginx Manager') : null),
+      h('div', { class: 'help' }, 'Если позже вашу роль понизят, токен тоже потеряет лишние права. Токен «Синхронизация серверов» — для «Настройки панели → Другие серверы» на другом сервере: он действует с вашими правами, но только для обмена между серверами (блокировки, настройки, сайты) — ни войти в панель, ни вызвать остальной API им нельзя.')),
     h('div', { class: 'field' }, h('label', {}, 'Срок действия'), h('select', { onchange: (e) => { st.days = +e.target.value; } },
       [[30, '30 дней'], [90, '90 дней'], [365, '1 год'], [0, 'Бессрочно']].map(([d, l]) => h('option', { value: d, selected: d === st.days }, l)))));
   const btn = h('button', { class: 'btn primary' }, 'Создать');

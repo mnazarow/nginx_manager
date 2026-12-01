@@ -178,7 +178,8 @@ export async function peersCard() {
   };
   const test = async (p) => {
     const r = await api(`/peers/${p.id}/test`, { method: 'POST' });
-    toast(r.ok ? `«${p.name}»: связь есть — ${r.name}, версия ${r.version}, роль токена «${r.role}»` : `«${p.name}»: ${r.error}`, r.ok ? 'good' : 'bad');
+    const RN = { admin: 'администратор', operator: 'оператор', viewer: 'наблюдатель' };
+    toast(r.ok ? `«${p.name}»: связь есть — ${r.name}, версия ${r.version}, токен: ${RN[r.role] || r.role}${r.scope === 'sync' ? ', только синхронизация' : ''}` : `«${p.name}»: ${r.error}`, r.ok ? 'good' : 'bad');
   };
   return h('div', {},
     h('div', { class: 'alert info mb' }, 'Серверы с Nginx Manager делятся блокировками IP и доверенными адресами: блокировка (ручная или автоматическая) на любом из них за минуту действует на всех. Настройки защиты от атак отправляются при сохранении или кнопкой, сайты с сертификатами — кнопкой «Перенести сайты». Добавьте серверы в «Настройки панели → Другие серверы» на каждом сервере — с API-токеном того сервера.'),
@@ -333,7 +334,42 @@ export async function compareDlg(p) {
       const res = await api('/peers/push', { method: 'POST', body: { what: 'protection', peer: p.id } });
       const x = Object.values(res.results || {})[0] || {};
       toast(x.ok ? `Настройки защиты применены на «${p.name}»` : `Не применены: ${x.error || 'ошибка'}`, x.ok ? 'good' : 'bad');
-    }) }, icon('upload'), `Отправить настройки защиты на «${p.name}»`) : null);
+    }) }, icon('upload'), `Отправить настройки защиты на «${p.name}»`) : null,
+    netsecDiff(r.netsec));
+  };
+  // сетевая защита: брандмауэр, fail2ban, IDS/IPS — поля и поштучно, с отправкой туда и забором сюда
+  const netsecDiff = (n) => {
+    if (!n) return null;
+    if (n.unsupported) return h('p', { class: 'small muted mt' }, `Сетевую защиту сравнить нельзя: на «${p.name}» версия Nginx Manager до 2.15.`);
+    const list = (title, xs) => xs.length ? h('div', { class: 'small mb' }, h('b', {}, title + ': '), xs.join(', ')) : null;
+    const items = (title, o) => o.only_here.length + o.only_there.length + o.changed.length ? h('div', { class: 'small mb' }, h('b', {}, title + ':'),
+      h('ul', { style: { margin: '2px 0 0', paddingLeft: '18px' } }, [...o.only_here.map(x => h('li', {}, x, h('span', { class: 'warning-text' }, ' — только здесь'))),
+        ...o.only_there.map(x => h('li', {}, x, h('span', { class: 'warning-text' }, ` — только на «${p.name}»`))),
+        ...o.changed.map(x => h('li', {}, x, h('span', { class: 'muted' }, ' — различается')))])) : null;
+    return h('div', { class: 'mt' },
+      h('h3', { class: 'sub-h', style: { margin: '10px 0 6px' } }, `Сетевая защита: различий ${n.total}`),
+      n.total ? [
+        n.firewall.fields.length ? list('Брандмауэр — настройки', n.firewall.fields) : null,
+        items('Правила брандмауэра', n.firewall.rules),
+        n.firewall.order ? h('div', { class: 'small mb warning-text' }, 'Общие правила брандмауэра идут в разном порядке') : null,
+        n.fail2ban.fields.length ? list('fail2ban — настройки', n.fail2ban.fields) : null,
+        items("Jail'ы fail2ban", n.fail2ban.jails), items('Свои фильтры fail2ban', n.fail2ban.filters),
+        n.ids.fields.length ? list('IDS/IPS — настройки', n.ids.fields) : null,
+        n.ids.local_rules ? h('div', { class: 'small mb' }, h('b', {}, 'Свои правила IDS/IPS (local.rules) различаются')) : null,
+        adm ? h('div', { class: 'row', style: { gap: '6px', marginTop: '6px' } },
+          h('button', { class: 'btn sm', type: 'button', onclick: (e) => act(e.currentTarget, async () => {
+            if (!await confirmDlg(`Отправить брандмауэр, fail2ban и IDS/IPS этого сервера на «${p.name}»? Правила брандмауэра применятся там с подтверждением; движок, порты SSH, интерфейс и режим IDS/IPS там останутся свои.`, { ok: 'Отправить' })) throw new Error('отменено');
+            const res = await api('/peers/push', { method: 'POST', body: { what: 'netsec', peer: p.id } });
+            const x = Object.values(res.results || {})[0] || {};
+            toast(x.ok ? `Сетевая защита отправлена на «${p.name}»` : `Не применена: ${x.error || 'ошибка'}`, x.ok ? 'good' : 'bad');
+          }) }, icon('upload'), 'Отправить туда'),
+          h('button', { class: 'btn sm', type: 'button', onclick: (e) => act(e.currentTarget, async () => {
+            if (!await confirmDlg(`Заменить брандмауэр, fail2ban и IDS/IPS здесь настройками с «${p.name}»? Свои у этого сервера (движок, порты SSH, интерфейс, режим IDS/IPS) останутся. Если брандмауэр здесь включён, правила применятся с подтверждением — подтвердите их в разделе «Брандмауэр».`, { ok: 'Забрать' })) throw new Error('отменено');
+            const res = await api(`/peers/${p.id}/netsec/pull`, { method: 'POST' });
+            const errs = Object.entries(res).filter(([, v]) => v && v.error).map(([k, v]) => `${k}: ${v.error}`);
+            toast(errs.length ? `Забрано с ошибками: ${errs.join('; ')}` : res.firewall?.pending ? 'Забрано. Подтвердите правила в разделе «Брандмауэр» — иначе они вернутся сами' : 'Сетевая защита забрана сюда', errs.length ? 'bad' : res.firewall?.pending ? 'warn' : 'good', '', 9000);
+          }) }, icon('download'), 'Забрать сюда')) : null]
+        : h('p', { class: 'small good-text' }, 'Совпадает (настройки, своих у каждого сервера, не учитываются)'));
   };
   await draw();
 }

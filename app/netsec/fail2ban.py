@@ -610,6 +610,34 @@ class Fail2banService:
         atomic_write(filter_dir() / f"{name}.conf", body, 0o644)
         return body
 
+    def custom_filters(self) -> Dict[str, str]:
+        """Свои фильтры, созданные в панели («nginx-manager-…», не встроенные): имя → текст файла."""
+        out: Dict[str, str] = {}
+        if not filter_dir().exists():
+            return out
+        for p in sorted(filter_dir().glob(f"{OURS}-*.conf")):
+            if p.stem in FILTERS:
+                continue
+            try:
+                text = p.read_text(errors="replace")
+            except OSError:
+                continue
+            if text.startswith("# Nginx Manager: свой фильтр"):
+                out[p.stem] = text
+        return out
+
+    def restore_filters(self, filters: Dict[str, Any]) -> List[str]:
+        """Записать свои фильтры (из копии настроек или с другого сервера); встроенные и чужие файлы не трогаются."""
+        done = []
+        for name, text in (filters or {}).items():
+            if not isinstance(text, str) or not re.fullmatch(r"nginx-manager-[a-z0-9-]{1,40}", str(name)) or \
+                    name in FILTERS or "[Definition]" not in text or len(text) > 100_000:
+                continue
+            filter_dir().mkdir(parents=True, exist_ok=True)
+            atomic_write(filter_dir() / f"{name}.conf", text, 0o644)
+            done.append(name)
+        return done
+
     def delete_filter(self, name: str) -> None:
         if not re.fullmatch(r"nginx-manager-[a-z0-9-]{1,40}", name) or name in FILTERS:
             raise ValueError("Удалять можно только свои фильтры (не встроенные фильтры панели)")

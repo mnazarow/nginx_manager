@@ -749,6 +749,13 @@ class Diagnostics:
         else:
             res.append(R("nsec_fw", g, "Брандмауэр панели", INFO, "выключен — порты сервера закрывает только "
                          "системный брандмауэр или облако"))
+        if cfg.docker_ports != "rules" and (await asyncio.to_thread(fw.env)).get("docker"):
+            pubs = [x for x in await asyncio.to_thread(fw.docker_published) if not x["local_only"]]
+            if pubs:
+                res.append(R("nsec_docker", g, "Порты Docker", WARN, "открыты всему интернету мимо правил брандмауэра: "
+                             + ", ".join(f"{x['container']} {x['port']}/{x['proto']}" for x in pubs[:8]),
+                             hint="Опубликуйте служебные порты на 127.0.0.1 (-p 127.0.0.1:5432:5432) или включите "
+                                  "«Брандмауэр → Настройки → Опубликованные порты Docker — только по правилам входящих»"))
         f2b = self.app.fail2ban
         if not f2b.installed():
             res.append(R("nsec_f2b", g, "Fail2ban", INFO, "не установлен — подбор паролей SSH и панели не "

@@ -165,13 +165,39 @@ server_ips() {
   { ip -o -4 addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1; } | head -5
 }
 
+# Процессы панели без systemd: и запущенные установщиком по полному пути, и запущенные вручную из каталога
+# программы («venv/bin/python -m app.main») — иначе старая панель продолжила бы работать на порту после обновления.
+panel_pids() {
+  local p c cwd
+  for p in /proc/[0-9]*; do
+    c="$(tr '\0' ' ' <"$p/cmdline" 2>/dev/null)" || continue
+    case "$c" in *"-m app.main"*) ;; *) continue ;; esac
+    cwd="$(readlink "$p/cwd" 2>/dev/null)"
+    case "$c" in "$INSTALL_DIR/venv/bin/python"*) echo "${p#/proc/}" ;; *) [ "$cwd" = "$INSTALL_DIR" ] && echo "${p#/proc/}" ;; esac
+  done
+}
+
+panel_kill() {
+  local pids i
+  pids="$(panel_pids)"
+  [ -n "$pids" ] || return 0
+  # shellcheck disable=SC2086
+  kill $pids 2>/dev/null || true
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    [ -z "$(panel_pids)" ] && return 0
+    sleep 1
+  done
+  # shellcheck disable=SC2046
+  kill -9 $(panel_pids) 2>/dev/null || true
+}
+
 service_start() {
   if has_systemd; then
     run systemctl daemon-reload
     run systemctl enable --now nginx-manager.service
   else
     warn "systemd не обнаружен (контейнер?) — сервис запускается в фоне без автозапуска"
-    pkill -f "$INSTALL_DIR/venv/bin/python -m app.main" 2>/dev/null || true
+    panel_kill
     cd "$INSTALL_DIR" || return 1
     if setsid -f true 2>/dev/null; then
       setsid -f nohup "$INSTALL_DIR/venv/bin/python" -m app.main >>/var/log/nginx-manager.log 2>&1 </dev/null
@@ -187,7 +213,7 @@ service_stop() {
   if has_systemd; then
     systemctl stop nginx-manager.service 2>/dev/null || true
   else
-    pkill -f "$INSTALL_DIR/venv/bin/python -m app.main" 2>/dev/null || true
+    panel_kill
   fi
   sleep 1
 }

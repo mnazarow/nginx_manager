@@ -8,7 +8,7 @@ getUpdates (длинный опрос, без входящих подключе�
   * нажавший — в списке разрешённых пользователей Telegram канала (если список задан).
 Каждое действие пишется в журнал событий и аудит с именем пользователя Telegram.
 
-Команды в том же чате (те же права): /status, /top, /ip, /ban, /unban, /help.
+Команды в том же чате (те же права): /status, /top, /ip, /ban, /unban, /fw, /ids, /f2b, /open, /help.
 """
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ import hmac
 import ipaddress
 import json
 import logging
+import re
 import secrets
 import socket
 import time
@@ -37,13 +38,20 @@ ACTIONS = {"b": "Заблокировать на сутки", "u": "Разбло
 AUDIT = {"b": "ip_banned", "u": "ip_unbanned", "r": "abuseipdb_report", "g": "access_grant_revoked",
          "s": "ids_suppress_add", "d": "ids_rule", "f": "fail2ban_unban"}
 MAX_CALLBACK = 64  # байт — ограничение Telegram
-COMMANDS = ("help", "start", "status", "top", "ip", "ban", "unban")
+COMMANDS = ("help", "start", "status", "top", "ip", "ban", "unban", "fw", "ids", "f2b", "open")
 HELP = ("Команды Nginx Manager:\n"
         "/status — состояние: nginx, атаки за час, блокировки, «Под атакой», проблемы\n"
         "/top — самые активные атакующие за час (с кнопками блокировки)\n"
-        "/ip 203.0.113.5 — адрес: атаки за неделю, сеть, блокировка\n"
+        "/ip 203.0.113.5 — адрес: оценка угрозы, атаки, брандмауэр, fail2ban, IDS/IPS, блокировка\n"
         "/ban 203.0.113.5 [часов] — заблокировать (по умолчанию на сутки)\n"
-        "/unban 203.0.113.5 — разблокировать")
+        "/unban 203.0.113.5 — разблокировать\n"
+        "/fw — брандмауэр: правила, отброшено за час\n"
+        "/ids — IDS/IPS: Suricata, срабатывания за час\n"
+        "/f2b — fail2ban: забанено сейчас, баны за час\n"
+        "/open ssh [часов] [адрес] — открыть порт (ssh, имя готового правила или номер): без адреса — "
+        "одноразовая ссылка, открывшему её порт откроется с его адреса")
+OPEN_ALIASES = {"ssh": "22", "rdp": "3389", "vnc": "5900", "postgres": "5432", "postgresql": "5432", "mysql": "3306",
+                "redis": "6379", "mongo": "27017", "mongodb": "27017"}
 
 
 def secret(db) -> bytes:
@@ -293,6 +301,14 @@ class TelegramActions:
             return self.status_text(), None
         if cmd == "top":
             return self.top_text()
+        if cmd == "fw":
+            return self.fw_text(), None
+        if cmd == "ids":
+            return self.ids_text(), None
+        if cmd == "f2b":
+            return self.f2b_text(), None
+        if cmd == "open":
+            return self.open_cmd(args, who, chat), None
         ip = args[0] if args else ""
         try:
             ipaddress.ip_network(ip, strict=False)
@@ -357,15 +373,152 @@ class TelegramActions:
             r = rows[0]
             text = (f"{ip}{' (' + r['country'] + ')' if r.get('country') else ''}"
                     f"{', AS' + str(r['asn']) + ' ' + r.get('org', '') if r.get('asn') else ''}\n"
-                    f"За неделю: атак {r['n']}, правил {r['rules']}, сайтов {r['sites']}, оценка угрозы {r['score']}, "
+                    f"За неделю: атак на сайты {r['n']}, правил {r['rules']}, сайтов {r['sites']}, "
                     f"инструмент — {r['tool_title']}")
         else:
-            text = f"{ip}: атак за неделю нет"
+            text = f"{ip}: атак на сайты за неделю нет"
+        try:  # сетевая защита и общая оценка угрозы
+            from ..netsec import timeline
+            if "/" not in ip:
+                d = timeline.build(self.app, ip, 7, limit=0)
+                th = d["threat"]
+                lv = {"high": "высокая", "medium": "средняя", "low": "низкая", "none": "нет признаков",
+                      "trusted": "доверенный"}.get(th["level"], th["level"])
+                text += f"\nОценка угрозы: {th['score']} ({lv})"
+                for x in th["parts"][:4]:
+                    text += f"\n • +{x['points']} {x['text']}"
+        except Exception:  # noqa: BLE001
+            log.exception("карточка адреса для Telegram")
         text += "\n" + (f"Заблокирован: {ban['reason']}" if ban else "Не заблокирован")
         acts = ["u"] if ban else ["b"]
         if self.app.protection.settings().abuseipdb_key:
             acts.append("r")
         return text, keyboard(secret(self.db), ip, acts, self.profile_url(ip))
+
+    # ---------------------------------------------------------------- сетевая защита
+    def fw_text(self) -> str:
+        fw = self.app.firewall
+        cfg = fw.settings()
+        now = time.time()
+        if not cfg.enabled:
+            return "Брандмауэр панели выключен"
+        drops = self.db.scalar("SELECT SUM(n) FROM fw_drop_minute WHERE ts>=?", (now - 3600,)) or 0
+        srcs = self.db.scalar("SELECT COUNT(DISTINCT src) FROM fw_drop_minute WHERE ts>=?", (now - 3600,)) or 0
+        ports = self.db.query("SELECT dport, proto, SUM(n) n FROM fw_drop_minute WHERE ts>=? AND dport>0 GROUP BY dport, "
+                              "proto ORDER BY n DESC LIMIT 3", (now - 3600,))
+        lines = [f"Брандмауэр: {sum(1 for r in cfg.rules if r.active_at(now))} правил действует из {len(cfg.rules)}, "
+                 f"входящие по умолчанию — {'запрещены' if cfg.default_in != 'accept' else 'разрешены'}"]
+        if fw.pending:
+            lines.append("⚠ Новые правила ждут подтверждения в панели — иначе откатятся")
+        lines.append(f"Отброшено за час: {drops} пакетов с {srcs} адресов"
+                     + (" (порты " + ", ".join(f"{r['dport']}/{r['proto']}" for r in ports) + ")" if ports else ""))
+        temp = [r for r in cfg.rules if r.expires and r.expires > now]
+        if temp:
+            lines.append("Временные: " + "; ".join(f"{r.name or r.ports} до "
+                                                    f"{time.strftime('%d.%m %H:%M', time.localtime(r.expires))}"
+                                                    for r in temp[:5]))
+        return "\n".join(lines)
+
+    def ids_text(self) -> str:
+        ids = self.app.ids
+        cfg = ids.settings()
+        if not cfg.enabled:
+            return "IDS/IPS выключена"
+        now = time.time()
+        running = ids.running() if ids.installed() else False
+        t = self.db.one("SELECT SUM(n) n, SUM(CASE WHEN severity=1 THEN n ELSE 0 END) high, SUM(CASE WHEN "
+                        "action='blocked' THEN n ELSE 0 END) blocked FROM ids_minute WHERE ts>=?", (now - 3600,)) or {}
+        top = self.db.query("SELECT sid, SUM(n) n FROM ids_minute WHERE ts>=? GROUP BY sid ORDER BY n DESC LIMIT 3",
+                            (now - 3600,))
+        names = {r["sid"]: r["msg"] for r in self.db.query(
+            "SELECT sid, MAX(msg) msg FROM ids_alerts WHERE sid IN (%s) GROUP BY sid" % ",".join("?" * len(top)),
+            [r["sid"] for r in top])} if top else {}
+        rs = self.db.kv_get("ids_ruleset", {}) or {}
+        lines = [f"IDS/IPS ({cfg.mode.upper()}): Suricata {'работает' if running else 'НЕ РАБОТАЕТ'}"
+                 + (f", правил {rs.get('enabled')}" if rs.get("enabled") else ""),
+                 f"Срабатываний за час: {int(t.get('n') or 0)} (серьёзных {int(t.get('high') or 0)}, "
+                 f"заблокировано {int(t.get('blocked') or 0)})"]
+        for r in top:
+            lines.append(f" • {(names.get(r['sid']) or 'sid ' + str(r['sid']))[:70]} — {r['n']}")
+        return "\n".join(lines)
+
+    def f2b_text(self) -> str:
+        now = time.time()
+        last = self.db.scalar("SELECT MAX(ts) FROM f2b_status") or 0
+        rows = self.db.query("SELECT jail, banned FROM f2b_status WHERE ts=? ORDER BY banned DESC", (last,)) \
+            if last and now - last < 900 else []
+        bans = self.db.scalar("SELECT COUNT(*) FROM f2b_bans WHERE ts>=?", (now - 3600,)) or 0
+        if not rows:
+            return f"fail2ban не отвечает (или не установлен); банов за час по истории: {bans}"
+        return "\n".join([f"fail2ban: забанено сейчас {sum(r['banned'] for r in rows)}, банов за час {bans}"]
+                         + [f" • {r['jail']}: {r['banned']}" for r in rows[:8]])
+
+    def open_cmd(self, args: List[str], who: str, chat: str) -> str:
+        """/open ssh [часов] [адрес]: с адресом — правило сразу; без — одноразовая ссылка (порт откроется адресу,
+        с которого её откроют)."""
+        if not args:
+            return "Укажите порт: /open ssh 2 — ссылка на 2 часа, /open 22 2 203.0.113.5 — сразу для адреса"
+        fw = self.app.firewall
+        name = args[0].lower()
+        from ..netsec.models import PORT_PRESETS
+        presets = {k.lower(): v for k, v in PORT_PRESETS.items()}
+        ports = OPEN_ALIASES.get(name) or presets.get(name) or (name if re.fullmatch(r"[\d,\-]+", name) else "")
+        if not ports:
+            return f"Не знаю порт «{args[0]}»: укажите номер, например /open 2222"
+        hours = 2.0
+        ip = ""
+        for a in args[1:]:
+            try:
+                ipaddress.ip_address(a)
+                ip = a
+                continue
+            except ValueError:
+                pass
+            try:
+                hours = max(0.25, min(float(a.replace(",", ".")), 24 * 7))
+            except ValueError:
+                return "Срок — число часов: /open ssh 2"
+        if not fw.settings().enabled:
+            return "Брандмауэр панели выключен — порты открывает системный брандмауэр, не панель"
+        proto = "udp" if name in ("wireguard", "openvpn", "ntp", "snmp") else "tcp+udp" if name == "dns" else "tcp"
+        if ip:
+            return self._open_now(ports, proto, hours, ip, who, chat)
+        p = self.app.panel()
+        if not p.panel_domain:
+            return ("Ссылку сделать не из чего: не задан домен панели (Настройки панели → Сеть). Укажите адрес: "
+                    f"/open {args[0]} {hours:g} 203.0.113.5")
+        try:
+            token = fw.knock_create(ports, proto, hours, who)
+        except ValueError as e:
+            return f"Не выполнено: {e}"
+        self.db.event("info", "firewall", f"Ссылка для открытия порта {ports} на {hours:g} ч выдана в Telegram ({who})")
+        return (f"Ссылка действует 15 минут и один раз. Откройте её с устройства, которому нужен доступ — порт "
+                f"{ports} откроется для его адреса на {hours:g} ч:\nhttps://{p.panel_domain}/knock/{token}")
+
+    def _open_now(self, ports: str, proto: str, hours: float, ip: str, who: str, chat: str) -> str:
+        from ..netsec.models import FirewallRule, FirewallSettings
+        fw = self.app.firewall
+        loop = getattr(getattr(self.app, "events", None), "loop", None)
+        if not loop or loop.is_closed():
+            return "Не выполнено: панель занята, повторите"
+        cfg = fw.settings()
+        rule = FirewallRule(name=f"Из Telegram: {who}"[:80], ports=ports, proto=proto, sources=[ip],
+                            expires=time.time() + hours * 3600,
+                            comment=f"/open из Telegram ({who})")
+        cfg.rules.insert(0, rule)
+        cfg = FirewallSettings.model_validate(cfg.model_dump())
+        if fw.pending:
+            return "Сейчас другие правила ждут подтверждения — повторите через пару минут"
+        fut = asyncio.run_coroutine_threadsafe(fw.apply(cfg, who, confirm=False), loop)
+        try:
+            fut.result(timeout=60)
+        except Exception as e:  # noqa: BLE001
+            return f"Не выполнено: {e}"[:190]
+        self.db.event("info", "firewall", f"Порт {ports} открыт для {ip} на {hours:g} ч из Telegram ({who})", {"ip": ip})
+        self.db.execute("INSERT INTO audit_log(ts, username, ip, action, target, details) VALUES(?,?,?,?,?,?)",
+                        (time.time(), who, "", "firewall_open", f"{ports} {ip}",
+                         json.dumps({"via": "telegram", "chat": chat, "hours": hours}, ensure_ascii=False)))
+        return f"Порт {ports} открыт для {ip} на {hours:g} ч (правило удалится само)"
 
     def poll_once(self, token_key: str, ch, timeout: int = 25) -> int:
         """Один длинный опрос getUpdates для бота канала; возвращает число обработанных нажатий и команд."""

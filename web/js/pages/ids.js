@@ -9,6 +9,9 @@ import { timeChart, setData, chartCard, destroyAll, seriesColor, css, barChart }
 import { can } from '../app.js';
 import { periodPicker, periodQuery, stepLabel, xFmt, dowHeatmap, svcState, ipLink, sevBadge, fmtDurShort } from './netsec-common.js';
 
+// списки без названия семейства помечают просто «вредонос» / «в списке»
+const badVerdict = (v) => ['вредонос', 'в списке', ''].includes(v) ? 'из списка вредоносов' : `вредонос: ${v}`;
+
 const TABS = [['overview', 'Обзор'], ['alerts', 'Срабатывания'], ['analytics', 'Аналитика'], ['traffic', 'Трафик'], ['noise', 'Шум'], ['rules', 'Правила'],
   ['categories', 'Категории и профили'], ['sources', 'Источники и обновление'], ['custom', 'Свои правила и подавления'], ['perf', 'Производительность'], ['settings', 'Настройки']];
 const STATE_LABEL = { on: 'включено', off: 'выключено', drop: 'блокировать', alert: 'записывать' };
@@ -272,7 +275,7 @@ async function traffic(view, ctx) {
       kpi('NXDOMAIN', fmtInt(t.nxdomain_total || 0), { cls: t.nxdomain_total > 100 ? 'warn' : '' }),
       kpi('Похожи на DGA', fmtInt(t.dga.length), { cls: t.dga.length ? 'warn' : '', foot: 'сгенерированные имена доменов' })),
     h('div', { class: 'grid g3 mt' },
-      card('Отпечатки TLS-клиентов (JA3)', bars(t.ja3, { labelFmt: (x) => h('span', { class: 'mono small' }, x.slice(0, 16) + '…'), extra: (r) => r.extra.sni || '', title: (r) => r.extra.string || '' }), { sub: share('ja3') + ' — одинаковый отпечаток у одного инструмента (браузер, curl, сканер)' }),
+      card('Отпечатки TLS-клиентов (JA3)', bars(t.ja3, { labelFmt: (x) => { const r = t.ja3.find(y => y.key === x); return h('span', {}, h('span', { class: 'mono small' }, x.slice(0, 16) + '…'), r && r.bad ? h('span', { style: { marginLeft: '6px' } }, badge(badVerdict(r.bad), 'bad')) : null); }, extra: (r) => r.extra.sni || '', title: (r) => r.extra.string || '' }), { sub: share('ja3') + ' — одинаковый отпечаток у одного инструмента (браузер, curl, сканер); отпечатки из списков вредоносов помечены' }),
       card('Запрошенные имена (SNI)', t.sni.length ? table([
         { title: 'Имя', render: (r) => h('span', {}, r.key, r.ours ? null : h('span', { style: { marginLeft: '6px' } }, badge(r.key === '(без SNI)' ? 'по IP' : 'не наш', 'warn'))) },
         { title: 'Раз', num: true, render: (r) => fmtInt(r.n) },
@@ -281,7 +284,7 @@ async function traffic(view, ctx) {
     h('div', { class: 'grid g3 mt' },
       card('DNS-запросы сервера', bars(t.dns, { extra: (r) => r.extra.rrtype || '' }), { sub: 'какие домены запрашивает сам сервер' }),
       card('Несуществующие домены (NXDOMAIN)', bars(t.nxdomain), { sub: 'много NXDOMAIN — опечатка в настройках или вредонос перебирает адреса' }),
-      card('Исходящие TLS-соединения', bars(t.tls_out, { extra: (r) => r.extra.dst || '' }), { sub: 'куда сервер подключается по TLS' })),
+      card('Исходящие TLS-соединения', bars(t.tls_out, { extra: (r) => (r.bad ? '⚠ отпечаток вредоноса · ' : '') + (r.extra.dst || '') }), { sub: 'куда сервер подключается по TLS' })),
     h('div', { class: 'grid g2 mt' },
       card('Похожие на сгенерированные домены (DGA)', t.dga.length ? table([
         { title: 'Домен', render: (r) => h('span', { class: 'mono small' }, r.key) },
@@ -291,7 +294,24 @@ async function traffic(view, ctx) {
       card('Впервые за период', (t.new_out || []).length || (t.new_ja3 || []).length ? table([
         { title: 'Что', render: (r) => r.kind ? (r.kind === 'dns' ? 'DNS-запрос' : 'TLS наружу') : 'отпечаток JA3' },
         { title: 'Значение', render: (r) => h('span', { class: 'mono small' }, r.key) }, { title: 'Впервые', render: (r) => fmtDate(r.first) },
-      ], [...(t.new_out || []), ...(t.new_ja3 || []).map(x => ({ ...x, kind: '' }))].slice(0, 20)) : h('p', { class: 'muted small' }, 'Ничего нового'), { flush: !!((t.new_out || []).length || (t.new_ja3 || []).length), sub: 'новые адресаты сервера и новые TLS-клиенты' })));
+      ], [...(t.new_out || []), ...(t.new_ja3 || []).map(x => ({ ...x, kind: '' }))].slice(0, 20)) : h('p', { class: 'muted small' }, 'Ничего нового'), { flush: !!((t.new_out || []).length || (t.new_ja3 || []).length), sub: 'новые адресаты сервера и новые TLS-клиенты' })),
+    filesCard(per.hours));
+}
+
+function filesCard(hours) {
+  const box = h('div', {}, loading());
+  api('/ids/files', { query: periodQuery(hours), silent: true }).then((f) => mount(box,
+    h('p', { class: 'small muted', style: { padding: '0 12px' } }, `В списках: отпечатков JA3 — ${fmtInt(f.reputation.ja3)}, хешей файлов вредоносов — ${fmtInt(f.reputation.files)}. `,
+      f.enabled ? `Файлов за период: ${fmtInt(f.total)}.` : 'Журнал файлов выключен — включите «fileinfo» в «Настройки → Журналы и хранение».'),
+    f.files.length ? table([
+      { title: 'Файл', render: (x) => h('div', {}, h('b', {}, x.filename || '(без имени)'), x.verdict ? h('span', { style: { marginLeft: '6px' } }, badge(badVerdict(x.verdict), 'bad')) : null,
+        h('div', { class: 'small muted mono', title: x.sha256 }, x.sha256.slice(0, 24) + '…')) },
+      { title: 'Тип', render: (x) => h('span', { class: 'small' }, x.magic || '—') }, { title: 'Протокол', render: (x) => (x.app_proto || '').toUpperCase() || '—' },
+      { title: 'Размер', num: true, render: (x) => fmtBytes(x.size || 0) }, { title: 'Раз', num: true, render: (x) => fmtInt(x.n) },
+      { title: 'Последний', render: (x) => fmtAgo(x.last) },
+    ], f.files) : null))
+    .catch((e) => mount(box, h('div', { class: 'alert bad' }, e.message)));
+  return card('Файлы в трафике', box, { cls: 'mt', flush: true, sub: 'Suricata видит файлы только без шифрования (HTTP, SMTP, FTP, SMB); хеши сверяются со списками вредоносов' });
 }
 
 // ---------------------------------------------------------------- шум: правила, дающие больше всего срабатываний
@@ -507,7 +527,52 @@ async function sources(view, ctx) {
         !ro && !s.builtin ? h('button', { class: 'btn sm ghost', onclick: async () => {
           if (!await confirmDlg(`Удалить источник «${s.name}» и его правила?`, { danger: true, ok: 'Удалить' })) return;
           await api(`/ids/sources/${s.id}`, { method: 'DELETE' }); toast('Удалён', 'good'); go('sources');
-        } }, icon('trash'), 'Удалить') : null) : null))));
+        } }, icon('trash'), 'Удалить') : null) : null))),
+    updatesCard());
+}
+
+// ---------------------------------------------------------------- что изменилось при обновлениях правил
+function updatesCard() {
+  const box = h('div', {}, loading());
+  api('/ids/updates', { silent: true }).then((list) => mount(box, list.length ? table([
+    { title: 'Когда', render: (u) => h('span', { title: fmtDate(u.ts) }, fmtAgo(u.ts)) },
+    { title: 'Новых', num: true, render: (u) => fmtInt(u.added_n || 0) }, { title: 'Изменено', num: true, render: (u) => fmtInt(u.changed_n || 0) },
+    { title: 'Удалено', num: true, render: (u) => fmtInt(u.removed_n || 0) },
+    { title: 'Стали блокировать', num: true, render: (u) => u.drop_n ? h('b', {}, fmtInt(u.drop_n)) : '—' },
+    { title: 'Сработали бы', num: true, render: (u) => u.replay_fired ? badge(fmtInt(u.replay_fired), 'warn') : '—' },
+    { title: '', srTitle: 'Действия', render: (u) => h('button', { class: 'btn sm', onclick: () => updateReport(u.id) }, 'Подробно') },
+  ], list) : h('p', { class: 'muted small' }, 'Отчёт появится после следующего обновления правил из источников')))
+    .catch((e) => mount(box, h('div', { class: 'alert bad' }, e.message)));
+  return card('Что изменилось при обновлениях', box, { cls: 'mt', flush: true, sub: 'новые, изменённые и удалённые правила; с записью трафика — какие новые правила сработали бы' });
+}
+
+async function updateReport(id) {
+  const body = h('div', {}, loading());
+  const m = modal({ title: 'Обновление правил', size: 'lg', body, footer: [h('button', { class: 'btn', onclick: () => m.close() }, 'Закрыть')] });
+  const r = await api(`/ids/updates/${id}`);
+  const rl = (xs) => table([
+    { title: 'Правило', render: (x) => h('a', { href: '#', onclick: (e) => { e.preventDefault(); m.close(); openRule(x.sid); } }, x.msg || `sid ${x.sid}`) },
+    { title: 'Категория', render: (x) => h('span', { class: 'small' }, x.category || '—') }, { title: 'Важность', render: (x) => sevBadge(x.severity) },
+    { title: 'Состояние', render: (x) => x.final_action === 'drop' ? badge('блокирует', 'bad') : x.enabled ? badge('записывает', 'info') : badge('выключено', '') },
+  ], xs);
+  const rp = r.replay;
+  mount(body,
+    h('div', { class: 'grid kpi5 mb' }, kpi('Новых', fmtInt(r.added_n)), kpi('Изменено', fmtInt(r.changed_n)), kpi('Удалено', fmtInt(r.removed_n)),
+      kpi('Включено', fmtInt(r.enabled_n), { foot: `высокой важности: ${fmtInt(r.high_enabled || 0)}` }), kpi('Стали блокировать', fmtInt(r.drop_n), { cls: r.drop_n ? 'warn' : '' })),
+    h('p', { class: 'small muted' }, `${fmtDate(r.ts)}, ${r.user}`),
+    rp ? h('div', { class: `alert ${rp.fired && rp.fired.length ? 'warn' : rp.ok ? 'good' : 'info'} mb` }, rp.ok
+      ? (rp.fired.length ? `На записанном трафике (${rp.pcap_mb} МБ, проверка ${rp.duration} с) сработали бы новые и изменённые правила: ${rp.fired.length}. Проверьте их до того, как они начнут блокировать.`
+        : `На записанном трафике (${rp.pcap_mb} МБ) новые и изменённые правила не сработали бы`) : `Проверка на записанном трафике: ${rp.error}`) : null,
+    rp && rp.fired && rp.fired.length ? card('Сработали бы на записанном трафике', table([
+      { title: 'Правило', render: (x) => h('a', { href: '#', onclick: (e) => { e.preventDefault(); m.close(); openRule(x.sid); } }, x.msg) },
+      { title: 'Важность', render: (x) => sevBadge(x.severity) }, { title: 'Раз', num: true, render: (x) => fmtInt(x.n) },
+      { title: 'Действие', render: (x) => x.final_action === 'drop' ? badge('блокирует', 'bad') : badge('записывает', 'info') },
+    ], rp.fired), { flush: true, cls: 'mb' }) : null,
+    (r.categories || []).length ? h('div', { class: 'small mb' }, h('b', {}, 'Новые по категориям: '), r.categories.map(([c, n]) => `${c} — ${n}`).join(', ')) : null,
+    (r.cves || []).length ? h('div', { class: 'small mb' }, h('b', {}, 'CVE в новых правилах: '), r.cves.slice(0, 40).join(', ')) : null,
+    (r.drop || []).length ? card('Стали блокировать', rl(r.drop), { flush: true, cls: 'mb' }) : null,
+    (r.added || []).length ? card(`Новые правила${r.added_n > r.added.length ? ` (первые ${r.added.length} из ${fmtInt(r.added_n)})` : ''}`, rl(r.added), { flush: true, cls: 'mb' }) : null,
+    (r.changed || []).length ? card('Изменённые правила', rl(r.changed), { flush: true }) : null);
 }
 
 // ---------------------------------------------------------------- свои правила и подавления

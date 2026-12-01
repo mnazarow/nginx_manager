@@ -117,15 +117,19 @@ def test_update_feeds_mixed_results(nm, tmp_path, monkeypatch):
 #  Самопроверка: «сырые» запросы
 # =============================================================================
 def _server(behaviour, tls_ctx=None):
+    """Тестовый сервер в своём потоке. Закрывать через _stop: close() не будит поток, ждущий в accept()."""
     srv = socket.socket()
     srv.bind(("127.0.0.1", 0))
     srv.listen(5)
+    srv.settimeout(0.1)
     port = srv.getsockname()[1]
 
     def loop():
-        while True:
+        while srv.fileno() != -1:
             try:
                 c, _ = srv.accept()
+            except socket.timeout:
+                continue
             except OSError:
                 return
             try:
@@ -140,8 +144,15 @@ def _server(behaviour, tls_ctx=None):
                     c.close()
                 except OSError:
                     pass
-    threading.Thread(target=loop, daemon=True).start()
-    return srv, port
+    t = threading.Thread(target=loop, daemon=True)
+    t.start()
+    return srv, port, t
+
+
+def _stop(srv, t):
+    srv.close()
+    t.join(5)
+    assert not t.is_alive()
 
 
 def test_raw_request_behaviours(tmp_path):
@@ -154,13 +165,13 @@ def test_raw_request_behaviours(tmp_path):
     }
     res = {}
     for name, beh in cases.items():
-        srv, port = _server(beh)
+        srv, port, t = _server(beh)
         try:
             res[name] = PS.raw_request("127.0.0.1", port, False, "a.test", "GET", "/../etc/passwd", {"X": "ü"},
                                        timeout=0.5, body=b"x=1")
         except OSError as e:
             res[name] = type(e).__name__ + ": " + str(e)
-        srv.close()
+        _stop(srv, t)
     assert res["ok"] == (403, {"server": "nginx", "x-nm": "1"})
     assert res["close"] == (None, {}) and res["garbage"] == (None, {})
     assert res["silent"] == "TimeoutError: нет ответа за 0.5 с"  # не «заблокировано»
@@ -177,13 +188,13 @@ def test_raw_request_behaviours(tmp_path):
                     "-out", str(tmp_path / "c"), "-days", "1", "-subj", "/CN=a.test"], check=True, capture_output=True)
     ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
     ctx.load_cert_chain(str(tmp_path / "c"), str(tmp_path / "k"))
-    srv, port = _server(cases["ok"], ctx)
+    srv, port, t = _server(cases["ok"], ctx)
     assert PS.raw_request("127.0.0.1", port, True, "a.test", "GET", "/", {}, timeout=2)[0] == 403
-    srv.close()
-    srv, port = _server(cases["garbage"])
+    _stop(srv, t)
+    srv, port, t = _server(cases["garbage"])
     with pytest.raises(OSError, match="ошибка TLS"):
         PS.raw_request("127.0.0.1", port, True, "a.test", "GET", "/", {}, timeout=2)
-    srv.close()
+    _stop(srv, t)
 
 
 # =============================================================================

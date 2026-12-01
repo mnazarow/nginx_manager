@@ -240,7 +240,7 @@ export async function attackersTab(view, { sites, c }) {
     segmented(PERIODS, String(hours), (v) => { hours = Number(v); load(); }),
     siteSelect(sites, site, (v) => { site = v; load(); }), search,
     segmented([['score', 'По угрозе'], ['n', 'По числу атак'], ['last', 'Недавние']], sort, (v) => { sort = v; load(); })),
-  h('div', { class: 'small muted mb' }, 'Оценка угрозы 0–100: объём атак, разнообразие правил (сканирование), число сайтов, инструмент атаки по User-Agent, попадание в ловушки. Щелчок по адресу — профиль.'),
+  h('div', { class: 'small muted mb' }, 'Оценка угрозы 0–100: атаки на сайты (объём, разнообразие правил, число сайтов, инструмент по User-Agent, ловушки), а также брандмауэр, fail2ban и IDS/IPS; «ур.» — на скольких уровнях защиты замечен адрес. Наведите на оценку — слагаемые; щелчок по адресу — профиль.'),
   body);
   const load = async () => {
     mount(body, loading());
@@ -250,7 +250,8 @@ export async function attackersTab(view, { sites, c }) {
       { title: 'IP', render: (r) => h('a', { href: '#', onclick: (e) => { e.preventDefault(); openIp(r.ip, { sites }); } }, h('code', {}, r.ip)) },
       { title: '', srTitle: 'Страна', render: (r) => countryTag(r.country) },
       { title: 'Сеть', render: (r) => r.asn ? h('a', { href: '#', class: 'small', title: r.org, onclick: (e) => { e.preventDefault(); q = `AS${r.asn}`; search.value = q; load(); } }, `AS${r.asn}`, h('div', { class: 'muted ellipsis', style: { maxWidth: '160px' } }, r.org)) : h('span', { class: 'muted' }, '—') },
-      { title: 'Угроза', render: (r) => badge(String(r.score), r.score >= 70 ? 'bad' : r.score >= 40 ? 'warn' : '') },
+      { title: 'Угроза', render: (r) => h('span', { style: { whiteSpace: 'nowrap' }, title: (r.threat || []).map(x => `+${x.points} ${x.text}`).join('\n') || 'оценка 0–100' },
+        badge(String(r.score), r.score >= 70 ? 'bad' : r.score >= 40 ? 'warn' : ''), r.layers > 1 ? h('span', { class: 'small muted' }, ` ${r.layers} ур.`) : null) },
       { title: 'Атак', num: true, render: (r) => fmtInt(r.n) },
       { title: 'Правил', num: true, render: (r) => fmtInt(r.rules) },
       { title: 'Сайтов', num: true, render: (r) => fmtInt(r.sites) },
@@ -302,7 +303,7 @@ export async function openIp(ip, { sites = [] } = {}) {
       d.trusted ? badge('доверенный', 'good') : null,
       (d.feeds || []).map(f => badge(f.type === 'bot' ? `робот: ${f.name}` : `в списке: ${f.name}`, f.type === 'bot' ? 'good' : 'warn'))),
     h('div', { class: 'grid kpi5' },
-      kpi('Угроза', String(d.score), { foot: 'оценка 0–100', cls: d.score >= 70 ? 'bad' : d.score >= 40 ? 'warn' : '' }),
+      kpi('Угроза', String(d.score), { foot: (d.threat || []).length ? h('span', { title: d.threat.map(x => `+${x.points} ${x.text}`).join('\n') }, d.threat.slice(0, 2).map(x => x.text).join('; ')) : 'оценка 0–100', cls: d.score >= 70 ? 'bad' : d.score >= 40 ? 'warn' : '' }),
       kpi('Атак за неделю', fmtInt(s.n || 0), { foot: (d.ever || {}).n ? `всего в журнале: ${fmtInt(d.ever.n)}` : '' }),
       kpi('Правил', fmtInt(s.rules || 0), { foot: `сайтов: ${fmtInt(s.sites || 0)}` }),
       kpi('Впервые', (d.ever || {}).first ? fmtAgo(d.ever.first) : '—', { foot: s.last ? `последний раз ${fmtAgo(s.last)}` : '' }),
