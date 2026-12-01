@@ -769,6 +769,11 @@ class Diagnostics:
                              fix="ids_start", fix_label="Запустить"))
             else:
                 perf = ids.perf or {}
+                n = len(await asyncio.to_thread(ids.pids))
+                if n > 1:
+                    res.append(R("nsec_ids_instances", g, "IDS/IPS", WARN, f"запущено экземпляров Suricata: {n}",
+                                 hint="Каждое событие записывается несколько раз", fix="ids_restart",
+                                 fix_label="Перезапустить"))
                 if perf.get("drop_pct", 0) > 1:
                     res.append(R("nsec_ids_drops", g, "IDS/IPS", WARN, f"Suricata не успевает: потеряно "
                                  f"{perf['drop_pct']}% пакетов", hint="Отключите лишние категории правил, увеличьте "
@@ -1423,6 +1428,9 @@ class Diagnostics:
             return res
         if action == "ids_start":
             ok, out = await asyncio.to_thread(self.app.ids.start, self.app.ids.settings())
+            return {"ok": ok, "output": out[-3000:]}
+        if action == "ids_restart":
+            ok, out = await asyncio.to_thread(self.app.ids.restart, self.app.ids.settings())
             return {"ok": ok, "output": out[-3000:]}
         if action == "ids_update":
             st = await self.app.ids.update(user=username)

@@ -103,6 +103,7 @@ async def theme_run(browser, a, axe, theme, out):
             ("#/ids?tab=analytics", ".hbars a.mono", ".modal .facts", "карточка адреса"),
             ("#/ids?tab=alerts", "table.t tbody tr td:nth-child(3) a", ".modal .facts", "срабатывание IDS"),
             ("#/ids?tab=rules", "table.t tbody tr td:nth-child(2) a", ".modal .rule-raw", "правило IDS"),
+            ("#/ids?tab=categories", "button:has-text('Профиль правил')", ".modal .card h3", "профили правил IDS"),
             ("#/fail2ban?tab=jails", "table.t tbody tr button[title='Изменить']", ".modal .field", "jail fail2ban")):
         await page.goto(f"{a.url}/{hash_}")
         await page.wait_for_timeout(2500)

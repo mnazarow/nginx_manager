@@ -109,6 +109,15 @@ def build(app, period: str = "day", start: Optional[float] = None, end: Optional
         lines.append("")
         lines.append("Безопасность:")
         lines.extend(sec)
+    # сетевая защита: брандмауэр, fail2ban, IDS/IPS
+    try:
+        net = netsec_lines(app, start, end, span)
+    except Exception:  # noqa: BLE001
+        net = []
+    if net:
+        lines.append("")
+        lines.append("Сетевая защита:")
+        lines.extend(net)
     # текущее состояние
     down = [t for t in app.health.targets.values() if t.state == "down"]
     lines.append("")
@@ -176,6 +185,81 @@ def security_lines(app, start: float, end: float, span: float) -> List[str]:
     att = db.scalar("SELECT COUNT(*) FROM attack_periods WHERE start>=? AND start<?", (start, end)) or 0
     if att:
         out.append(f" • режим «Под атакой» включался: {att} раз")
+    return out
+
+
+def netsec_lines(app, start: float, end: float, span: float) -> List[str]:
+    """Раздел «Сетевая защита»: отброшенные брандмауэром пакеты, баны fail2ban, срабатывания IDS/IPS.
+    Пусто, если ни один из трёх разделов не включён и за период ничего не было."""
+    from ..netsec.firewall import GUARD_COUNTERS, MAIN_COUNTERS
+    db = app.db
+    out: List[str] = []
+    fw = getattr(app, "firewall", None)
+    if fw is not None and (fw.settings().enabled or db.scalar("SELECT 1 FROM fw_drop_minute WHERE ts>=? LIMIT 1",
+                                                              (start,))):
+        titles = {**GUARD_COUNTERS, **MAIN_COUNTERS, "policy": "политика по умолчанию"}
+
+        def drops(a: float, b: float) -> int:
+            return db.scalar("SELECT SUM(n) FROM fw_drop_minute WHERE ts>=? AND ts<?", (a, b)) or 0
+        n, pn = drops(start, end), drops(start - span, start)
+        if n or pn:
+            srcs = db.scalar("SELECT COUNT(DISTINCT src) FROM fw_drop_minute WHERE ts>=? AND ts<?", (start, end)) or 0
+            tags = db.query("SELECT tag, SUM(n) AS n FROM fw_drop_minute WHERE ts>=? AND ts<? GROUP BY tag "
+                            "ORDER BY n DESC LIMIT 3", (start, end))
+            ports = db.query("SELECT dport, proto, SUM(n) AS n FROM fw_drop_minute WHERE ts>=? AND ts<? AND dport>0 "
+                             "GROUP BY dport, proto ORDER BY n DESC LIMIT 3", (start, end))
+            out.append(f" • брандмауэр отбросил {_num(n)} пакетов{_delta(n, pn)} с {_num(srcs)} адресов"
+                       + (": " + "; ".join(f"{titles.get(r['tag'], 'правило ' + r['tag'][2:] if r['tag'].startswith('r_') else r['tag']).lower()} — {_num(r['n'])}" for r in tags) if tags else "")
+                       + (" · чаще всего стучались на порты " + ", ".join(f"{r['dport']}/{r['proto'] or 'tcp'}"
+                                                                         for r in ports) if ports else ""))
+        elif fw.settings().enabled:
+            out.append(" • брандмауэр: отброшенных пакетов не записано")
+    f2b = getattr(app, "fail2ban", None)
+    if f2b is not None and (f2b.settings().managed or db.scalar("SELECT 1 FROM f2b_bans WHERE ts>=? LIMIT 1",
+                                                                (start - span,))):
+        def bans(a: float, b: float) -> int:
+            return db.scalar("SELECT COUNT(*) FROM f2b_bans WHERE ts>=? AND ts<?", (a, b)) or 0
+        n, pn = bans(start, end), bans(start - span, start)
+        if n or pn:
+            jails = db.query("SELECT jail, COUNT(*) AS n FROM f2b_bans WHERE ts>=? AND ts<? GROUP BY jail "
+                             "ORDER BY n DESC LIMIT 3", (start, end))
+            rep = db.scalar("SELECT COUNT(*) FROM (SELECT ip FROM f2b_bans WHERE ts>=? AND ts<? GROUP BY ip "
+                            "HAVING COUNT(*)>1)", (start, end)) or 0
+            out.append(f" • fail2ban забанил {_num(n)} раз{_delta(n, pn)}"
+                       + (" (" + ", ".join(f"{r['jail']} — {_num(r['n'])}" for r in jails) + ")" if jails else "")
+                       + (f"; повторно попадались {_num(rep)} адресов" if rep else ""))
+        else:
+            out.append(" • fail2ban: банов за период не было")
+    ids = getattr(app, "ids", None)
+    if ids is not None and (ids.settings().enabled or db.scalar("SELECT 1 FROM ids_minute WHERE ts>=? LIMIT 1",
+                                                                (start - span,))):
+        def alerts(a: float, b: float) -> Dict[str, int]:
+            return {r["action"]: r["n"] or 0 for r in db.query(
+                "SELECT action, SUM(n) AS n FROM ids_minute WHERE ts>=? AND ts<? GROUP BY action", (a, b))}
+        cur, prev = alerts(start, end), alerts(start - span, start)
+        n, pn = sum(cur.values()), sum(prev.values())
+        if n or pn:
+            sev1 = db.scalar("SELECT SUM(n) FROM ids_minute WHERE ts>=? AND ts<? AND severity=1", (start, end)) or 0
+            srcs = db.scalar("SELECT COUNT(DISTINCT ip) FROM ids_src_minute WHERE ts>=? AND ts<?", (start, end)) or 0
+            top = db.query("SELECT sid, SUM(n) AS n FROM ids_minute WHERE ts>=? AND ts<? GROUP BY sid ORDER BY n DESC "
+                           "LIMIT 3", (start, end))
+            names = {r["sid"]: r["msg"] for r in db.query(
+                "SELECT sid, msg FROM ids_alerts WHERE sid IN (%s) GROUP BY sid" % ",".join("?" * len(top)),
+                tuple(r["sid"] for r in top))} if top else {}
+            out.append(f" • IDS/IPS: срабатываний {_num(n)}{_delta(n, pn)}, серьёзных {_num(sev1)}"
+                       + (f", заблокировано {_num(cur.get('blocked', 0))}" if cur.get("blocked") else "")
+                       + f"; источников {_num(srcs)}")
+            if top:
+                out.append(" • чаще всего: " + "; ".join(f"{(names.get(r['sid']) or 'правило ' + str(r['sid']))[:70]}"
+                                                        f" — {_num(r['n'])}" for r in top))
+            share = top[0]["n"] / n if top and n else 0
+            if share >= 0.5 and n >= 100:
+                out.append(f" • ⚠ одно правило дало {_pct(share * 100, 0)} всех срабатываний — проверьте, не шум ли "
+                           "это (IDS/IPS → «Шум»)")
+        elif ids.settings().enabled:
+            out.append(" • IDS/IPS: срабатываний не было")
+        if ids.settings().enabled and ids.installed() and not ids.running():
+            out.append(" • ⚠ Suricata сейчас не запущена")
     return out
 
 

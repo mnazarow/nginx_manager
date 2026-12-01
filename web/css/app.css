@@ -543,6 +543,11 @@ kbd { font: 600 10.5px var(--mono, ui-monospace, monospace); border: 1px solid v
 .budget-bar span.warn { background: var(--warning); }
 .budget-bar span.bad { background: var(--critical); }
 table.t tr.total td { background: var(--surface-2); }
+/* хронология адреса (карточка адреса сетевой защиты) */
+.ev-timeline { list-style: none; margin: 0 0 8px; padding: 0 0 0 14px; border-left: 2px solid var(--line); max-height: 360px; overflow: auto; }
+.ev-item { position: relative; padding: 4px 0 8px 10px; }
+.ev-item::before { content: ''; position: absolute; left: -20px; top: 9px; width: 10px; height: 10px; border-radius: 50%; background: var(--surface); border: 2px solid var(--line-2); }
+.ev-when { margin-bottom: 2px; }
 .heatmap { display: grid; grid-template-columns: 28px repeat(24, minmax(14px, 1fr)); gap: 2px; align-items: center; }
 .hm-h { font-size: 11px; color: var(--muted); text-align: left; }
 .hm-d { font-size: 12px; color: var(--muted); }

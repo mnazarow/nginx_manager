@@ -65,6 +65,82 @@ ET_CATEGORIES = {
 }
 
 
+EVENT_TYPE_RE = re.compile(r'"event_type"\s*:\s*"([a-z_]+)"')
+INGEST_TYPES = {"alert", "stats", "drop", "tls", "dns", "anomaly"}
+TRAFFIC_KEYS_PER_HOUR = 3000
+TRAFFIC_KINDS = {"ja3": "Отпечатки TLS-клиентов (JA3)", "sni": "Запрошенные имена (SNI)",
+                 "tls_out": "Исходящие TLS-соединения сервера", "dns": "DNS-запросы сервера",
+                 "nxdomain": "Несуществующие домены (NXDOMAIN)", "anomaly": "Аномалии протоколов"}
+
+
+NOISY_CATEGORIES = {"INFO", "POLICY", "HUNTING", "GAMES", "CHAT", "P2P", "INAPPROPRIATE", "USER_AGENTS", "MISC",
+                    "DNS", "ICMP", "TOR", "JA3", "DECODER_EVENTS"}
+_NOT_WEB = {"GAMES", "CHAT", "P2P", "INAPPROPRIATE", "MOBILE_MALWARE", "WEB_CLIENT", "ADWARE_PUP", "SCADA", "VOIP",
+            "TFTP", "NETBIOS", "IMAP", "POP3", "DELETED", "RETIRED", "EXPLOIT_KIT", "PHISHING"}
+_ALWAYS_DROP = {"WEB_SERVER", "WEB_SPECIFIC_APPS", "EXPLOIT", "SHELLCODE", "ATTACK_RESPONSE", "COMPROMISED", "CIARMY",
+                "DROP", "DSHIELD", "BOTCC", "WORM", "COINMINER"}
+PROFILES: Dict[str, Dict[str, Any]] = {
+    "web": {"title": "Веб-сервер", "description":
+            "Атаки на веб-серверы и приложения, эксплойты, сканеры, ботнеты. Выключены категории для рабочих "
+            "станций и других служб: браузеры, игры, мессенджеры, P2P, почтовые протоколы, VoIP, SCADA, "
+            "информационные и «охота за угрозами». В IPS блокируются атаки на веб и известные плохие адреса.",
+            "disable": _NOT_WEB | {"INFO", "POLICY", "HUNTING"}, "drop": _ALWAYS_DROP,
+            "set": {"drop_severity": 0, "autoban_severity": 1, "autoban_count": 3, "notify_severity": 1}},
+    "quiet": {"title": "Минимальный шум", "description":
+              "Только то, что почти всегда — настоящая атака: эксплойты, шелл-код, вредоносы, ботнеты, атаки на "
+              "веб. Выключены сканирование, ICMP, DNS, Tor, JA3, User-Agent и всё информационное. Подходит для "
+              "нагруженных серверов: меньше событий и нагрузки на процессор.",
+              "disable": _NOT_WEB | NOISY_CATEGORIES | {"SCAN", "CURRENT_EVENTS", "SMTP", "SNMP", "TELNET", "FTP",
+                                                        "RPC", "SQL"},
+              "drop": _ALWAYS_DROP,
+              "set": {"drop_severity": 0, "autoban_severity": 1, "autoban_count": 5, "notify_severity": 1}},
+    "max": {"title": "Максимальная защита", "description":
+            "Все категории, кроме устаревших; дополнительно источники abuse.ch (C&C-сертификаты и раздача "
+            "вредоносов). В IPS блокируется всё высокой важности, автоблокировка — после трёх срабатываний высокой и "
+            "средней важности. Больше событий и ложных срабатываний — следите за вкладкой «Шум».",
+            "disable": {"DELETED", "RETIRED"}, "drop": _ALWAYS_DROP | {"SCAN", "EXPLOIT_KIT", "MALWARE", "PHISHING"},
+            "sources_on": ("abuse.ch/sslbl-blacklist", "abuse.ch/urlhaus"),
+            "set": {"drop_severity": 1, "autoban_severity": 2, "autoban_count": 3, "notify_severity": 1}},
+}
+
+
+CDN_DOMAINS = {"cloudfront.net", "akamaiedge.net", "akamai.net", "akamaized.net", "edgekey.net", "edgesuite.net",
+               "googlevideo.com", "googleusercontent.com", "gvt1.com", "amazonaws.com", "azureedge.net",
+               "azurefd.net", "windows.net", "fastly.net", "fastlylb.net", "cdn77.org", "cloudflare.net",
+               "cloudflare-dns.com", "llnwd.net", "trafficmanager.net", "elb.amazonaws.com", "r2.dev", "b-cdn.net",
+               "digitaloceanspaces.com", "herokuapp.com", "vercel-dns.com", "netlify.app", "yandex.net"}
+
+
+def dga_score(name: str) -> int:
+    """0–100: насколько домен похож на сгенерированный алгоритмом (DGA): длинная случайная метка, высокая энтропия,
+    цифры вперемешку с буквами, длинные цепочки согласных. Грубая эвристика — повод посмотреть, не приговор."""
+    import math
+    labels = [x for x in name.lower().strip(".").split(".") if x]
+    if len(labels) < 2:
+        return 0
+    if labels[-1] in ("arpa", "local", "localhost", "internal", "lan") or name.endswith((".in-addr.arpa", ".ip6.arpa")):
+        return 0
+    if ".".join(labels[-2:]) in CDN_DOMAINS:  # у CDN и облаков случайные имена — норма
+        return 0
+    lab = max(labels[:-1], key=len)
+    if len(lab) < 8 or lab.startswith("xn--"):
+        return 0
+    freq = Counter(lab)
+    ent = -sum(c / len(lab) * math.log2(c / len(lab)) for c in freq.values())
+    digits = sum(ch.isdigit() for ch in lab) / len(lab)
+    vowels = sum(ch in "aeiouy" for ch in lab) / len(lab)
+    run = max((len(m) for m in re.findall(r"[bcdfghjklmnpqrstvwxz]+", lab)), default=0)
+    score = 0.0
+    score += min(35, max(0, (ent - 2.8) * 30))
+    score += min(20, max(0, (len(lab) - 10) * 2))
+    score += 20 if 0.15 < digits < 0.7 else 0
+    score += 15 if vowels < 0.2 else 0
+    score += min(15, max(0, (run - 3) * 5))
+    if "-" in lab:
+        score -= 15
+    return int(max(0, min(100, score)))
+
+
 def data_dir() -> Path:
     d = settings.data_dir / "ids"
     d.mkdir(parents=True, exist_ok=True)
@@ -89,8 +165,17 @@ def threshold_path() -> Path:
     return data_dir() / "threshold.config"
 
 
+LOGROTATE = Path("/etc/logrotate.d/nginx-manager-suricata")
+
+
+def eve_dir() -> Path:
+    """Свой подкаталог: системный logrotate Suricata (/var/log/suricata/*.json) его не трогает — у панели свой,
+    с ограничением размера."""
+    return LOG_DIR / "nginx-manager"
+
+
 def eve_path() -> Path:
-    return LOG_DIR / "eve.json"
+    return eve_dir() / "eve.json"
 
 
 # =============================================================================
@@ -335,6 +420,9 @@ class IdsService:
         self._update_lock: Optional[asyncio.Lock] = None  # создаётся в цикле событий (Python 3.9)
         self.update_state: Dict[str, Any] = self.db.kv_get("ids_update_state", {}) or {}
         self.minute: Counter = Counter()
+        self.alert_totals: Counter = Counter()  # (важность, действие) с запуска панели — для /metrics
+        self.traffic: Dict[Tuple[int, str, str], List[Any]] = {}  # (час, вид, ключ) → [число, пример]
+        self.traffic_keys: Counter = Counter()  # (час, вид) → разных ключей (ограничение памяти и базы)
         self.src_minute: Dict[Tuple[int, str], List[Any]] = {}
         self.alert_rows: List[Tuple] = []
         self.perf: Dict[str, Any] = {}
@@ -372,6 +460,20 @@ class IdsService:
         if code == 0 and out.strip():
             return int(out.split()[0])
         return None
+
+    def pids(self) -> List[int]:
+        """Все процессы Suricata (если когда-то запустилось два экземпляра — остановить оба)."""
+        out: List[int] = []
+        try:
+            pid = int(PIDFILE.read_text().strip())
+            os.kill(pid, 0)
+            out.append(pid)
+        except (OSError, ValueError):
+            pass
+        code, text = run(["pidof", "suricata"], timeout=10) if which("pidof") else (1, "")
+        if code == 0:
+            out += [int(x) for x in text.split() if x.isdigit() and int(x) not in out]
+        return out
 
     def running(self) -> bool:
         return self.pid() is not None
@@ -471,7 +573,8 @@ class IdsService:
               f"threshold-file: {threshold_path()}", f"default-log-dir: {LOG_DIR}/", "",
               "stats:", "  enabled: yes", "  interval: 30", "",
               "outputs:", "  - fast:", "      enabled: no", "  - eve-log:", "      enabled: yes",
-              "      filetype: regular", "      filename: eve.json", "      community-id: yes", "      types:"]
+              "      filetype: regular", "      filename: nginx-manager/eve.json", "      community-id: yes",
+              "      types:"]
         L += [t for t in eve_types if t]
         L += ["", "af-packet:", f"  - interface: {iface}", "    cluster-id: 99", "    cluster-type: cluster_flow",
               "    defrag: yes", "    use-mmap: yes", "  - interface: default", "",
@@ -490,7 +593,42 @@ class IdsService:
                 args += ["-q", str(q)]
         else:
             args += [f"--af-packet={cfg.interface or self.default_iface()}"]
+        if "tls" in cfg.eve_types:  # отпечатки JA3/JA3S для вкладки «Трафик» (по умолчанию — только если их ждут правила)
+            args += ["--set", "app-layer.protocols.tls.ja3-fingerprints=yes"]
         return args
+
+    def write_logrotate(self, cfg: IdsSettings) -> None:
+        eve_dir().mkdir(parents=True, exist_ok=True)
+        text = (f"# Nginx Manager: журнал событий Suricata для панели (раздел «IDS/IPS → Настройки → Журналы»)\n"
+                f"{eve_dir()}/*.json {{\n    daily\n    maxsize {cfg.eve_max_mb}M\n    rotate {cfg.eve_rotate}\n"
+                "    missingok\n    notifempty\n    compress\n    delaycompress\n    copytruncate\n}\n")
+        if not LOGROTATE.parent.is_dir():
+            return
+        if not LOGROTATE.exists() or LOGROTATE.read_text() != text:
+            atomic_write(LOGROTATE, text, 0o644)
+
+    def rotate_if_big(self) -> bool:
+        """eve.json больше предела — ротировать сейчас (logrotate -f или своими силами)."""
+        cfg = self.settings()
+        p = eve_path()
+        try:
+            size = p.stat().st_size
+        except OSError:
+            return False
+        if size < cfg.eve_max_mb * 1024 * 1024:
+            return False
+        if which("logrotate") and LOGROTATE.exists():
+            code, out = run(["logrotate", "-f", str(LOGROTATE)], timeout=600)
+            if code == 0:
+                return True
+            log.warning("logrotate eve.json: %s", out[-300:])
+        # без logrotate: старый файл — eve.json.1, Suricata открывает новый
+        old = p.with_name(p.name + ".1")
+        old.unlink(missing_ok=True)
+        os.replace(p, old)
+        if self.command("reopen-log-files") is None and self.pid():
+            os.kill(self.pid(), signal.SIGHUP)
+        return True
 
     def write_dropin(self, cfg: IdsSettings) -> bool:
         if not has_systemd() or not os.path.isdir("/etc/systemd/system"):
@@ -521,6 +659,8 @@ class IdsService:
             if code == 0 and not self.running():
                 code, out = run(["systemctl", "restart", "suricata"], timeout=120)
             return code == 0, out
+        if self.running():  # без systemd второй запуск дал бы два экземпляра, и каждое событие записалось бы дважды
+            return True, "Suricata уже запущена"
         PIDFILE.unlink(missing_ok=True)
         code, out = run(["suricata", "-D", *self.run_args(cfg)], timeout=120)
         return code == 0, out
@@ -529,12 +669,13 @@ class IdsService:
         if has_systemd():
             code, out = run(["systemctl", "stop", "suricata"], timeout=120)
             return code == 0, out
-        pid = self.pid()
-        if pid:
+        pids = self.pids()
+        for pid in pids:
             try:
                 os.kill(pid, signal.SIGTERM)
             except OSError as e:
                 return False, str(e)
+        if pids:
             for _ in range(50):
                 if not self.running():
                     break
@@ -601,6 +742,7 @@ class IdsService:
             self.build_ruleset(cfg)
         backup = OUR_CONF.read_text() if OUR_CONF.exists() else None
         OUR_CONF.parent.mkdir(parents=True, exist_ok=True)
+        self.write_logrotate(cfg)
         atomic_write(OUR_CONF, self.render_config(cfg), 0o644)
         self.write_threshold(cfg)
         ok, out = self.test_config()
@@ -803,6 +945,7 @@ class IdsService:
         if self.installed():
             # конфигурация — всегда по текущим настройкам (файл от старой версии мог устареть)
             OUR_CONF.parent.mkdir(parents=True, exist_ok=True)
+            self.write_logrotate(cfg)
             atomic_write(OUR_CONF, self.render_config(cfg), 0o644)
             self.write_threshold(cfg)
             test_ok, test_out = self.test_config()
@@ -1011,9 +1154,8 @@ class IdsService:
     def ingest(self, lines: Sequence[str]) -> int:
         n = 0
         for line in lines:
-            if '"event_type":"alert"' not in line and '"event_type":"stats"' not in line and \
-                    '"event_type": "alert"' not in line and '"event_type": "stats"' not in line and \
-                    '"event_type":"drop"' not in line:
+            m = EVENT_TYPE_RE.search(line[:400])
+            if not m or m.group(1) not in INGEST_TYPES:
                 continue
             try:
                 ev = json.loads(line)
@@ -1027,7 +1169,61 @@ class IdsService:
                 n += 1
             elif et == "stats":
                 self.observe_stats(ev)
+            elif et in ("tls", "dns", "anomaly"):
+                try:
+                    self.observe_traffic(et, ev)
+                except Exception:  # noqa: BLE001 — странное событие не должно ломать разбор журнала
+                    pass
         return n
+
+    # ---------------------------------------------------------------- трафик: TLS (JA3), DNS сервера, аномалии
+    def _traffic(self, ts: float, kind: str, key: str, sample: Dict[str, Any]) -> None:
+        hour = int(ts // 3600 * 3600)
+        k = (hour, kind, key[:200])
+        if k not in self.traffic:
+            if self.traffic_keys[(hour, kind)] >= TRAFFIC_KEYS_PER_HOUR:
+                k = (hour, kind, "(прочие)")
+            else:
+                self.traffic_keys[(hour, kind)] += 1
+        cur = self.traffic.get(k)
+        if cur:
+            cur[0] += 1
+        else:
+            self.traffic[k] = [1, {x: y for x, y in sample.items() if y}]
+
+    def observe_traffic(self, et: str, ev: Dict[str, Any]) -> None:
+        ts = _ts(ev.get("timestamp")) or time.time()
+        src, dst = str(ev.get("src_ip") or ""), str(ev.get("dest_ip") or "")
+        home = self.home_nets()
+        src_home, dst_home = _in_nets(src, home), _in_nets(dst, home)
+        if et == "tls":
+            t = ev.get("tls") or {}
+            sni = str(t.get("sni") or "")[:200]
+            ja3 = (t.get("ja3") or {}) if isinstance(t.get("ja3"), dict) else {}
+            if src_home and not dst_home:  # сервер сам ходит наружу по TLS
+                self._traffic(ts, "tls_out", sni or dst, {"dst": dst, "port": ev.get("dest_port"),
+                                                           "ja3": ja3.get("hash"), "version": t.get("version")})
+                return
+            if ja3.get("hash"):
+                self._traffic(ts, "ja3", str(ja3["hash"]), {"src": src, "sni": sni,
+                                                             "string": str(ja3.get("string") or "")[:300],
+                                                             "version": t.get("version")})
+            self._traffic(ts, "sni", sni or "(без SNI)", {"src": src, "version": t.get("version")})
+        elif et == "dns":
+            d = ev.get("dns") or {}
+            name = str(d.get("rrname") or "").rstrip(".").lower()[:200]
+            if not name:
+                return
+            if d.get("type") == "query" and src_home and not dst_home:
+                self._traffic(ts, "dns", name, {"rrtype": d.get("rrtype"), "server": dst})
+            elif d.get("type") == "answer" and str(d.get("rcode") or "").upper() == "NXDOMAIN" and \
+                    (dst_home or src_home):
+                self._traffic(ts, "nxdomain", name, {"rrtype": d.get("rrtype")})
+        elif et == "anomaly":
+            a = ev.get("anomaly") or {}
+            key = str(a.get("event") or a.get("code") or a.get("type") or "unknown")[:120]
+            self._traffic(ts, "anomaly", key, {"type": a.get("type"), "layer": a.get("layer"),
+                                               "src": src, "proto": ev.get("app_proto") or ev.get("proto")})
 
     def observe_alert(self, ev: Dict[str, Any]) -> None:
         a = ev.get("alert") or {}
@@ -1061,6 +1257,7 @@ class IdsService:
                                 _int(ev.get("dest_port")), str(ev.get("app_proto") or "")[:20], cc, host, url,
                                 json.dumps({k: v for k, v in extra.items() if v}, ensure_ascii=False)[:2000]))
         self.minute[(minute, sid, sev, cat[:120], action)] += 1
+        self.alert_totals[(sev, action)] += 1
         key = (minute, attacker)
         cur = self.src_minute.get(key)
         if cur:
@@ -1129,6 +1326,14 @@ class IdsService:
         rows, self.alert_rows = self.alert_rows, []
         mins, self.minute = self.minute, Counter()
         srcs, self.src_minute = self.src_minute, {}
+        traffic, self.traffic = self.traffic, {}
+        if traffic:
+            hour_now = int(time.time() // 3600 * 3600)
+            self.traffic_keys = Counter({k: v for k, v in self.traffic_keys.items() if k[0] >= hour_now - 3600})
+            self.db.executemany(
+                "INSERT INTO ids_traffic(ts, kind, key, n, extra) VALUES(?,?,?,?,?) ON CONFLICT(ts, kind, key) "
+                "DO UPDATE SET n=n+excluded.n", [(*k, v[0], json.dumps(v[1], ensure_ascii=False)[:1000])
+                                                  for k, v in traffic.items()])
         if rows:
             self.db.executemany("INSERT INTO ids_alerts(ts, sid, gid, rev, msg, category, severity, action, proto, "
                                 "src_ip, src_port, dst_ip, dst_port, app_proto, country, host, url, extra) "
@@ -1145,13 +1350,13 @@ class IdsService:
 
     def cleanup(self) -> None:
         cut = time.time() - self.settings().keep_days * 86400
-        for t in ("ids_alerts", "ids_minute", "ids_src_minute", "ids_perf"):
+        for t in ("ids_alerts", "ids_minute", "ids_src_minute", "ids_perf", "ids_traffic"):
             self.db.execute(f"DELETE FROM {t} WHERE ts<?", (cut,))
 
     # ---------------------------------------------------------------- фоновый цикл
     async def run(self) -> None:
         from ..stats.collector import LogTailer
-        last_flush = last_clean = 0.0
+        last_flush = last_clean = last_rotate = 0.0
         tail_task = None
         while True:
             try:
@@ -1167,6 +1372,9 @@ class IdsService:
                 if now - last_clean > 3600:
                     last_clean = now
                     self.cleanup()
+                if now - last_rotate > 300:
+                    last_rotate = now
+                    await asyncio.to_thread(self.rotate_if_big)
             except asyncio.CancelledError:
                 if tail_task:
                     tail_task.cancel()
@@ -1194,6 +1402,7 @@ class IdsService:
             r = self.command("uptime", timeout=5)
             uptime = r.get("message") if r else None
         return {"installed": inst, "version": suricata_version() if inst else "", "running": running,
+                "instances": len(self.pids()) if running else 0,
                 "build": bi, "ips_supported": self.ips_supported() if inst else False, "enabled": cfg.enabled,
                 "mode": cfg.mode, "interface": cfg.interface or self.default_iface(), "home_net": self.home_net(cfg),
                 "ruleset": self.db.kv_get("ids_ruleset", {}) or {}, "update": self.update_state, "sources": sources,
@@ -1278,6 +1487,136 @@ class IdsService:
             "attackers_n": self.db.scalar("SELECT COUNT(DISTINCT ip) FROM ids_src_minute WHERE ts>=? AND ts<?",
                                           (int(start), int(end))) or 0,
         }
+
+    def traffic_report(self, start: float, end: float, limit: int = 30) -> Dict[str, Any]:
+        """Вкладка «Трафик»: TLS-клиенты по JA3, запрошенные SNI, исходящий TLS и DNS сервера, NXDOMAIN, аномалии."""
+        cfg = self.settings()
+        a, b = int(start) // 3600 * 3600, int(end)
+        out: Dict[str, Any] = {"enabled_types": cfg.eve_types, "kinds": TRAFFIC_KINDS}
+        for kind in TRAFFIC_KINDS:
+            rows = self.db.query("SELECT key, SUM(n) n, MAX(extra) extra, MIN(ts) first, MAX(ts) last FROM ids_traffic "
+                                 "WHERE kind=? AND ts>=? AND ts<? GROUP BY key ORDER BY n DESC LIMIT ?",
+                                 (kind, a, b, limit))
+            for r in rows:
+                try:
+                    r["extra"] = json.loads(r["extra"] or "{}")
+                except ValueError:
+                    r["extra"] = {}
+            out[kind] = rows
+            out[kind + "_total"] = self.db.scalar("SELECT SUM(n) FROM ids_traffic WHERE kind=? AND ts>=? AND ts<?",
+                                                  (kind, a, b)) or 0
+            out[kind + "_keys"] = self.db.scalar("SELECT COUNT(DISTINCT key) FROM ids_traffic WHERE kind=? AND ts>=? "
+                                                 "AND ts<?", (kind, a, b)) or 0
+        # домены, похожие на сгенерированные (DGA): среди DNS-запросов сервера и NXDOMAIN
+        cand = self.db.query("SELECT key, kind, SUM(n) n FROM ids_traffic WHERE kind IN ('dns','nxdomain') AND ts>=? "
+                             "AND ts<? GROUP BY key, kind ORDER BY n DESC LIMIT 5000", (a, b))
+        dga: Dict[str, Dict[str, Any]] = {}
+        for r in cand:
+            cur = dga.get(r["key"])
+            if cur:  # один домен: запрос сервера и ответ NXDOMAIN — одной строкой
+                cur["kinds"].append(r["kind"])
+                cur["n"] = max(cur["n"], r["n"])
+                continue
+            sc = dga_score(r["key"])
+            if sc >= 60:
+                dga[r["key"]] = {"key": r["key"], "kinds": [r["kind"]], "n": r["n"], "score": sc}
+        out["dga"] = sorted(dga.values(), key=lambda x: (-x["score"], -x["n"]))[:limit]
+        # новые за период отпечатки JA3 и домены (раньше не встречались)
+        out["new_ja3"] = self.db.query("SELECT key, SUM(n) n, MIN(ts) first FROM ids_traffic WHERE kind='ja3' GROUP BY "
+                                       "key HAVING first>=? AND first<? ORDER BY n DESC LIMIT ?", (a, b, limit))
+        out["new_out"] = self.db.query("SELECT key, kind, SUM(n) n, MIN(ts) first FROM ids_traffic WHERE kind IN "
+                                       "('tls_out','dns') GROUP BY key, kind HAVING first>=? AND first<? AND "
+                                       "first>(SELECT MIN(ts) FROM ids_traffic)+86400 ORDER BY first DESC LIMIT ?",
+                                       (a, b, limit))
+        ours = set()
+        try:
+            for _sid, site in (self.app.last_applied_state() or self.app.nginx.load_state()).sites:
+                ours.update(d.lower() for d in site.domains)
+        except Exception:  # noqa: BLE001
+            pass
+        for r in out["sni"]:
+            k = r["key"].lower()
+            r["ours"] = k in ours or any(d.startswith("*.") and k.endswith(d[1:]) for d in ours)
+        return out
+
+    # ---------------------------------------------------------------- профили правил и шум
+    def profile_plan(self, name: str) -> Tuple[IdsSettings, Dict[str, Any]]:
+        """Настройки после применения профиля и что изменится (категории, правила, источники)."""
+        prof = PROFILES.get(name)
+        if not prof:
+            raise ValueError("Неизвестный профиль")
+        cur = self.settings()
+        cfg = cur.model_copy(deep=True)
+        have = {r["category"]: (r["total"], r["enabled"] or 0) for r in self.rules_db.query(
+            "SELECT category, COUNT(*) total, SUM(enabled) enabled FROM rules GROUP BY category")}
+        cats = set(have) | set(ET_CATEGORIES)
+        cfg.disabled_categories = sorted(c for c in cats if c in prof["disable"])
+        cfg.drop_categories = sorted(c for c in cats if c in prof.get("drop", ()))
+        for k, v in prof.get("set", {}).items():
+            setattr(cfg, k, v)
+        for src in cfg.sources:
+            if src.id in prof.get("sources_on", ()):
+                src.enabled = True
+        cfg = IdsSettings.model_validate(cfg.model_dump())
+        now_off = set(cfg.disabled_categories) - set(cur.disabled_categories)
+        now_on = set(cur.disabled_categories) - set(cfg.disabled_categories)
+
+        def rules_in(cs) -> int:
+            return sum(have.get(c, (0, 0))[0] for c in cs)
+        hits = {h["category"]: h["n"] for h in self.db.query(
+            "SELECT category, SUM(n) n FROM ids_minute WHERE ts>=? GROUP BY category", (time.time() - 7 * 86400,))}
+        diff = {"profile": name, "title": prof["title"], "description": prof["description"],
+                "disable": sorted(now_off), "enable": sorted(now_on),
+                "rules_off": rules_in(now_off), "rules_on": rules_in(now_on),
+                "alerts_7d_removed": sum(hits.get(c, 0) for c in now_off),
+                "drop": sorted(set(cfg.drop_categories) - set(cur.drop_categories)),
+                "sources_on": [x.name for x, y in zip(cfg.sources, cur.sources) if x.enabled and not y.enabled],
+                "changes": {k: [getattr(cur, k), v] for k, v in prof.get("set", {}).items() if getattr(cur, k) != v}}
+        return cfg, diff
+
+    def noise(self, days: int = 7, limit: int = 15) -> Dict[str, Any]:
+        """Самые «шумные» правила: доля срабатываний, источники и что с ними можно сделать."""
+        since = int(time.time() - days * 86400)
+        total = self.db.scalar("SELECT SUM(n) FROM ids_minute WHERE ts>=?", (since,)) or 0
+        rows = self.db.query("SELECT sid, SUM(n) n, MIN(severity) severity, MAX(category) category, "
+                             "SUM(CASE WHEN action='blocked' THEN n ELSE 0 END) blocked, COUNT(DISTINCT ts/86400) days "
+                             "FROM ids_minute WHERE ts>=? GROUP BY sid ORDER BY n DESC LIMIT ?", (since, limit))
+        cfg = self.settings()
+        home = self.home_nets()
+        sup = {(x.sid, x.ip) for x in cfg.suppress}
+        msgs = {}
+        if rows:
+            msgs = {r["sid"]: r["msg"] for r in self.rules_db.query(
+                f"SELECT sid, msg FROM rules WHERE sid IN ({','.join('?' * len(rows))})", [r["sid"] for r in rows])}
+        out = []
+        for r in rows:
+            share = r["n"] / total if total else 0
+            srcs = self.db.query("SELECT src_ip ip, COUNT(*) n FROM ids_alerts WHERE sid=? AND ts>=? GROUP BY src_ip "
+                                 "ORDER BY n DESC LIMIT 5", (r["sid"], since))
+            nsrc = self.db.scalar("SELECT COUNT(DISTINCT src_ip) FROM ids_alerts WHERE sid=? AND ts>=?",
+                                  (r["sid"], since)) or 0
+            logged = sum(x["n"] for x in srcs) or 1
+            top = srcs[0] if srcs else None
+            advice: List[Dict[str, Any]] = []
+            if top and top["n"] / logged >= 0.8 and (r["sid"], top["ip"]) not in sup:
+                own = _in_nets(top["ip"], home)
+                advice.append({"action": "suppress", "ip": top["ip"],
+                               "text": f"почти все срабатывания от {top['ip']}"
+                                       + (" (это ваша сеть — вероятно, ложное срабатывание)" if own else "")})
+            if r["severity"] >= 3 and share >= 0.05:
+                advice.append({"action": "off", "text": "информационное правило даёт заметную долю всех событий"})
+            if r["category"] in NOISY_CATEGORIES and share >= 0.05:
+                advice.append({"action": "category_off", "category": r["category"],
+                               "text": f"категория «{ET_CATEGORIES.get(r['category'], r['category'])}» редко "
+                                       "полезна на веб-сервере"})
+            if r["severity"] == 1 and not r["blocked"] and cfg.mode == "ips":
+                advice.append({"action": "drop", "text": "серьёзное правило в IPS только записывает — можно "
+                                                          "блокировать"})
+            out.append({**r, "msg": msgs.get(r["sid"], f"sid {r['sid']}"), "share": round(share, 4),
+                        "sources": nsrc, "top_sources": srcs, "advice": advice,
+                        "disabled": r["sid"] in cfg.disabled_sids})
+        return {"days": days, "total": total, "rules": out,
+                "top_share": round(sum(x["n"] for x in out[:3]) / total, 4) if total else 0}
 
     def alerts(self, start: float, end: float, q: str = "", sid: int = 0, ip: str = "", severity: int = 0,
                action: str = "", limit: int = 200, offset: int = 0) -> Dict[str, Any]:

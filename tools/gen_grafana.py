@@ -213,6 +213,50 @@ def build():
              thresholds=[{"color": "green", "value": None}, {"color": "orange", "value": 3 * 86400}]),
     ]
     y += 20
+    p.append(row("Сетевая защита: брандмауэр, fail2ban, IDS/IPS", y))
+    y += 1
+    p += [
+        series("Брандмауэр: отброшено по причинам", [
+            target(f"sum by (reason) (rate(nm_firewall_logged_drops_total{{{SEL}}}{RI}))", "{{reason}}")],
+            0, y, w=12, unit="pps", stack=True,
+            desc="Пакеты, отброшенные правилами панели и записанные в журнал ядра: policy — политика по умолчанию, "
+                 "ban — блокировки IP, feeds — списки угроз, geo — запрет стран, honey — порты-ловушки, syn — "
+                 "SYN-флуд, r_<номер> — ваши правила"),
+        series("Брандмауэр: счётчики защиты", [
+            target(f'sum by (title) (rate(nm_firewall_packets_total{{{SEL},table="guard"}}{RI}))', "{{title}}")],
+            12, y, w=12, unit="pps",
+            desc="Счётчики nftables таблицы защиты (nm_guard): сколько пакетов в секунду попадает под каждую проверку"),
+        stat("Брандмауэр включён", f"min(nm_firewall_enabled{{{SEL}}})", 0, y + 8, w=4,
+             mappings=[{"type": "value", "options": {"0": {"text": "нет", "color": "orange"},
+                                                     "1": {"text": "да", "color": "green"}}}]),
+        stat("Ждёт подтверждения", f"max(nm_firewall_pending_confirm{{{SEL}}})", 4, y + 8, w=4,
+             desc="Правила применены, но не подтверждены — откатятся сами",
+             mappings=[{"type": "value", "options": {"0": {"text": "нет", "color": "green"},
+                                                     "1": {"text": "да", "color": "orange"}}}]),
+        stat("fail2ban: забанено сейчас", f"sum(nm_fail2ban_banned{{{SEL}}})", 8, y + 8, w=4,
+             thresholds=[{"color": "green", "value": None}, {"color": "orange", "value": 50}]),
+        stat("IDS/IPS: Suricata работает", f"min(nm_ids_up{{{SEL}}})", 12, y + 8, w=4,
+             mappings=[{"type": "value", "options": {"0": {"text": "нет", "color": "red"},
+                                                     "1": {"text": "да", "color": "green"}}}]),
+        stat("IDS/IPS: потери пакетов", f"sum(rate(nm_ids_kernel_drops_total{{{SEL}}}{RI})) / "
+                                        f"clamp_min(sum(rate(nm_ids_packets_total{{{SEL}}}{RI})), 1) * 100",
+             16, y + 8, w=4, unit="percent", decimals=2,
+             desc="Доля пакетов, которые ядро не успело передать Suricata; больше 1% — нужно больше потоков или "
+                  "профиль «минимальный шум»",
+             thresholds=[{"color": "green", "value": None}, {"color": "orange", "value": 1}, {"color": "red", "value": 5}]),
+        stat("IDS/IPS: правила обновлены", f"max(nm_ids_rules_age_seconds{{{SEL}}})", 20, y + 8, w=4, unit="s",
+             thresholds=[{"color": "green", "value": None}, {"color": "orange", "value": 3 * 86400}]),
+        series("fail2ban: баны и попытки", [
+            target(f"sum by (jail) (increase(nm_fail2ban_bans_total{{{SEL}}}[1h]))", "баны {{jail}}", "A"),
+            target(f"sum by (jail) (nm_fail2ban_failed{{{SEL}}})", "попытки сейчас {{jail}}", "B")],
+            0, y + 12, w=12, unit="short", desc="Новые баны за час и неудачные попытки в окне каждого jail'а"),
+        series("IDS/IPS: срабатывания", [
+            target(f'sum by (severity) (rate(nm_ids_alerts_total{{{SEL}}}{RI})) * 60', "важность {{severity}}", "A"),
+            target(f'sum(rate(nm_ids_alerts_total{{{SEL},action="blocked"}}{RI})) * 60', "заблокировано", "B")],
+            12, y + 12, w=12, unit="short", desc="Срабатываний в минуту: 1 — серьёзные, 2 — средние, 3 — "
+                                                  "информационные; «заблокировано» — режим IPS"),
+    ]
+    y += 20
     p.append(row("Сервер и nginx", y))
     y += 1
     p += [

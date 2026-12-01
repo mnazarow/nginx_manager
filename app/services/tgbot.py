@@ -23,14 +23,20 @@ import socket
 import time
 import urllib.error
 import urllib.request
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 from ..config import VERSION
 
 log = logging.getLogger("nm.tgbot")
 
 ACTIONS = {"b": "Заблокировать на сутки", "u": "Разблокировать", "r": "Пожаловаться в AbuseIPDB",
-           "g": "Закрыть доступ"}  # g — доступ к сайту, открытый по ссылке (параметр — номер выдачи)
+           "g": "Закрыть доступ",  # g — доступ к сайту, открытый по ссылке (параметр — номер выдачи)
+           "s": "Подавить для адреса",  # s — подавление правила IDS для источника (параметр «sid/адрес»)
+           "d": "Выключить правило",  # d — выключить правило IDS (параметр — sid)
+           "f": "Разбанить в fail2ban"}  # f — снять бан fail2ban во всех jail'ах
+AUDIT = {"b": "ip_banned", "u": "ip_unbanned", "r": "abuseipdb_report", "g": "access_grant_revoked",
+         "s": "ids_suppress_add", "d": "ids_rule", "f": "fail2ban_unban"}
+MAX_CALLBACK = 64  # байт — ограничение Telegram
 COMMANDS = ("help", "start", "status", "top", "ip", "ban", "unban")
 HELP = ("Команды Nginx Manager:\n"
         "/status — состояние: nginx, атаки за час, блокировки, «Под атакой», проблемы\n"
@@ -65,24 +71,39 @@ def parse_callback(key: bytes, data: str) -> Optional[Tuple[str, str]]:
     ip = ":".join(parts[2:-1])  # в IPv6 есть двоеточия
     if not hmac.compare_digest(sig, sign(key, act, ip)):
         return None
-    if act == "g":
+    if act in ("g", "d"):
         return (act, ip) if ip.isdigit() else None
+    addr = ip
+    if act == "s":
+        sid, _, addr = ip.partition("/")
+        if not sid.isdigit():
+            return None
     try:
-        ipaddress.ip_network(ip, strict=False)
+        ipaddress.ip_network(addr, strict=False)
     except ValueError:
         return None
     return act, ip
 
 
-def keyboard(key: bytes, ip: str, acts: List[str], profile_url: str = "") -> Dict[str, Any]:
-    row = [{"text": ACTIONS[a], "callback_data": callback_data(key, a, ip)} for a in acts if a in ACTIONS]
+Act = Union[str, Tuple[str, str]]
+
+
+def keyboard(key: bytes, ip: str, acts: Sequence[Act], profile_url: str = "") -> Dict[str, Any]:
+    """Кнопки под уведомлением. Действие — буква (параметр — адрес) или пара (буква, свой параметр); кнопки, чьи
+    данные не помещаются в 64 байта Telegram (длинный IPv6 с номером правила), не показываются."""
+    row = []
+    for a in acts:
+        act, param = (a, ip) if isinstance(a, str) else a
+        data = callback_data(key, act, param) if act in ACTIONS else ""
+        if data and len(data.encode()) <= MAX_CALLBACK:
+            row.append({"text": ACTIONS[act], "callback_data": data})
     rows = [row[:2], row[2:]] if len(row) > 2 else [row]
     if profile_url:
         rows.append([{"text": "Профиль адреса в панели", "url": profile_url}])
     return {"inline_keyboard": [r for r in rows if r]}
 
 
-def actions_for(source: str, message: str, details: Any) -> Tuple[str, List[str]]:
+def actions_for(source: str, message: str, details: Any) -> Tuple[str, List[Act]]:
     """Адрес и кнопки для уведомления о событии (адрес берётся из подробностей события)."""
     if not isinstance(details, dict):
         return "", []
@@ -96,6 +117,13 @@ def actions_for(source: str, message: str, details: Any) -> Tuple[str, List[str]
     except ValueError:
         return "", []
     if source == "bans" and message.startswith("Автоблокировка"):
+        return ip, ["u", "r"]
+    if source == "fail2ban" and details.get("jail"):
+        return ip, ["f", "b"]
+    if source == "ids" and str(details.get("sid") or "").isdigit() and int(details["sid"]):
+        sid = str(int(details["sid"]))
+        return ip, ["b", ("s", f"{sid}/{ip}"), ("d", sid)]
+    if source == "ids" and message.startswith("IDS/IPS:") and "заблокирован" in message:
         return ip, ["u", "r"]
     if details.get("attacker"):
         return ip, ["b", "r"]
@@ -184,6 +212,15 @@ class TelegramActions:
                 spawn_sync(self.app)
                 self.db.event("info", "bans", f"Разблокирован {ip} из Telegram ({who})")
                 msg = f"{ip} разблокирован"
+            elif act in ("s", "d"):
+                sid, _, addr = ip.partition("/")
+                msg, done = self.ids_suppress(int(sid), addr, who) if act == "s" else self.ids_disable(int(ip), who)
+                if not done:
+                    return msg
+            elif act == "f":
+                self.app.fail2ban.unban(ip)
+                self.db.event("info", "fail2ban", f"Fail2ban: {ip} разбанен из Telegram ({who})")
+                msg = f"{ip} разбанен в fail2ban"
             elif act == "g":
                 g = self.db.one("SELECT * FROM ipaccess_grants WHERE id=?", (int(ip),))
                 if not g or g["expires_at"] <= time.time():
@@ -200,10 +237,38 @@ class TelegramActions:
         except Exception as e:  # noqa: BLE001
             return f"Не выполнено: {e}"[:190]
         self.db.execute("INSERT INTO audit_log(ts, username, ip, action, target, details) VALUES(?,?,?,?,?,?)",
-                        (time.time(), who, "", {"b": "ip_banned", "u": "ip_unbanned", "r": "abuseipdb_report",
-                                                "g": "access_grant_revoked"}[act],
+                        (time.time(), who, "", AUDIT[act],
                          ip, json.dumps({"via": "telegram", "chat": chat}, ensure_ascii=False)))
         return msg
+
+    def _soon(self, make) -> None:
+        """Запустить корутину в цикле событий панели (кнопки обрабатываются в отдельном потоке)."""
+        loop = getattr(self.app.events, "loop", None)
+        if loop and not loop.is_closed():
+            loop.call_soon_threadsafe(make)
+
+    def ids_suppress(self, sid: int, ip: str, who: str) -> Tuple[str, bool]:
+        from ..netsec.models import IdsSuppress
+        ids = self.app.ids
+        cfg = ids.settings()
+        sup = IdsSuppress(sid=sid, track="by_src", ip=ip, comment=f"из Telegram ({who})"[:200])
+        if any(x.sid == sup.sid and x.track == sup.track and x.ip == sup.ip for x in cfg.suppress):
+            return f"Правило {sid} для {ip} уже подавлено", False
+        cfg.suppress.append(sup)
+        ids.save(cfg)
+        ids.write_threshold(cfg)
+        ok, out = ids.reload_rules()
+        self.db.event("info", "ids", f"IDS/IPS: правило {sid} подавлено для {ip} из Telegram ({who})")
+        return f"Правило {sid} подавлено для {ip}" + ("" if ok else " (Suricata перечитает правила при запуске)"), True
+
+    def ids_disable(self, sid: int, who: str) -> Tuple[str, bool]:
+        ids = self.app.ids
+        if sid in ids.settings().disabled_sids:
+            return f"Правило {sid} уже выключено", False
+        ids.save(ids.set_rule(sid, "off"))
+        self._soon(lambda: ids.rebuild_later(who))
+        self.db.event("info", "ids", f"IDS/IPS: правило {sid} выключено из Telegram ({who})")
+        return f"Правило {sid} выключено, правила пересобираются", True
 
     # ---------------------------------------------------------------- команды
     def command(self, ch, msg: Dict[str, Any]) -> Optional[Tuple[str, Optional[Dict[str, Any]]]]:

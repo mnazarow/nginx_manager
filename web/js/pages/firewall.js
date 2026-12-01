@@ -9,7 +9,8 @@ import { can, refreshState } from '../app.js';
 import { periodPicker, periodQuery, stepLabel, xFmt, dowHeatmap, svcState, ipLink, tagTitle, TAG_TITLES, filterable } from './netsec-common.js';
 
 const TABS = [['overview', 'Обзор'], ['rules', 'Правила'], ['guard', 'Защита'], ['stats', 'Статистика'], ['analytics', 'Аналитика'],
-  ['log', 'Журнал'], ['connections', 'Соединения'], ['check', 'Проверка'], ['settings', 'Настройки']];
+  ['log', 'Журнал'], ['connections', 'Соединения'], ['outbound', 'Исходящие'], ['check', 'Проверка'], ['settings', 'Настройки']];
+const DAYS = { mon: 'пн', tue: 'вт', wed: 'ср', thu: 'чт', fri: 'пт', sat: 'сб', sun: 'вс' };
 const ACTION = { allow: ['разрешить', 'good'], deny: ['запретить', 'bad'], reject: ['отклонить', 'bad'], limit: ['ограничить', 'warn'] };
 const PROTO = { tcp: 'TCP', udp: 'UDP', 'tcp+udp': 'TCP+UDP', icmp: 'ICMP', any: 'любой' };
 const VERDICT = { accept: ['открыт', 'good'], drop: ['закрыт', 'bad'], reject: ['отклоняется', 'bad'], local: ['только локально', ''],
@@ -33,7 +34,7 @@ export async function render(root, c) {
         can('admin') ? h('button', { class: 'btn primary', onclick: () => applyDialog(ctx) }, icon('check'), 'Применить') : null)),
     pendingBanner(st), statusBanner(st),
     tabs(TABS.map(([id, label]) => ({ id, label, badge: id === 'rules' ? String(st.rules_enabled) : '' })), tab, (t) => go(t)), view);
-  const R = { overview, rules, guard, stats, analytics, log, connections, check, settings }[tab] || overview;
+  const R = { overview, rules, guard, stats, analytics, log, connections, outbound, check, settings }[tab] || overview;
   await R(view, ctx);
   return () => destroyAll(charts);
 }
@@ -137,6 +138,7 @@ async function overview(view, ctx) {
       card('Источники', hbars(sts.tops.sources.slice(0, 10).map(r => ({ label: r.key, value: r.n, extra: r.country || '' })), { labelFmt: (x) => ipLink(x) }), { sub: 'больше всего отброшенных пакетов' }),
       card('Порты', hbars(sts.tops.ports.slice(0, 10).map(r => ({ label: `${r.key}/${(r.proto || '').toLowerCase()}`, value: r.n, extra: `${r.sources} адр.` }))), { sub: 'куда стучались' }),
       card('Причины', hbars(sts.tops.tags.map(r => ({ label: tagTitle(r.key), value: r.n, extra: `${r.sources} адр.` }))), { sub: 'какое правило отбросило' })),
+    st.env.docker ? dockerCard(ctx) : null,
     st.honey_caught.length ? card('Пойманы портами-ловушками', table([
       { title: 'Адрес', render: (r) => ipLink(r.ip) }, { title: 'Заблокирован ещё', render: (r) => r.expires ? fmtDurS(r.expires) : '—' },
     ], st.honey_caught.slice(0, 50)), { cls: 'mt', flush: true, sub: 'обращение к порту-ловушке — признак сканера; адрес отрезан от всех портов' }) : null);
@@ -216,6 +218,10 @@ function ruleSummary(r) {
   if (r.dests && r.dests.length) parts.push('на ' + r.dests.join(', '));
   if (r.iface) parts.push('интерфейс ' + r.iface);
   if (r.action === 'limit') parts.push(`не чаще ${r.rate} новых соединений в ${{ second: 'секунду', minute: 'минуту', hour: 'час' }[r.per]} с адреса`);
+  if ((r.days || []).length || r.time_from || r.time_to) {
+    parts.push('по расписанию: ' + [(r.days || []).length ? r.days.map(d => DAYS[d]).join(', ') : 'каждый день',
+      r.time_from || r.time_to ? `${r.time_from || '00:00'}–${r.time_to || '24:00'}` : ''].filter(Boolean).join(' '));
+  }
   return parts.join(' · ');
 }
 
@@ -483,6 +489,79 @@ async function connections(view) {
   mount(view, h('div', { class: 'toolbar' }, h('button', { class: 'btn sm', onclick: () => { mount(box, loading()); load(); } }, icon('refresh'), 'Обновить'),
     h('span', { class: 'muted small' }, 'Снимок установленных соединений (ss); соединение с адреса, который сейчас блокируется, уже установлено раньше')), box);
   load();
+}
+
+// ---------------------------------------------------------------- Docker: опубликованные порты контейнеров
+function dockerCard(ctx) {
+  const box = h('div', {}, loading());
+  api('/firewall/docker', { silent: true }).then((d) => {
+    const V = { accept: ['открыт', 'warn'], drop: ['закрыт снаружи', 'good'], local: ['только localhost', ''] };
+    mount(box, h('div', {},
+      h('p', { class: 'small' }, d.mode === 'rules' ? 'Порты контейнеров открыты снаружи только по правилам входящих.'
+        : h('span', {}, h('b', {}, 'Опубликованные порты контейнеров открыты всем: '), 'Docker пропускает трафик к ним мимо правил входящих. Чтобы закрыть их, включите «Опубликованные порты Docker → Только по правилам входящих» в настройках.'),
+      ' ', d.protect ? 'Блокировки IP, списки угроз и запрет стран действуют и на контейнеры.' : h('span', { class: 'warning-text' }, 'Защита (блокировки, списки, страны) на контейнеры не распространяется.')),
+      d.ports.length ? table([
+        { title: 'Контейнер', render: (x) => h('div', {}, h('b', {}, x.container), h('div', { class: 'small muted' }, x.image)) },
+        { title: 'Порт сервера', render: (x) => `${x.host === '0.0.0.0' || x.host === '::' ? '' : x.host + ':'}${x.port}${x.port_to !== x.port ? '-' + x.port_to : ''}/${x.proto}` },
+        { title: 'В контейнере', render: (x) => String(x.target) },
+        { title: 'Снаружи', render: (x) => h('span', { title: x.reason }, badge(...(V[x.verdict] || [x.verdict, '']))) },
+      ], d.ports) : h('p', { class: 'muted small' }, 'Контейнеров с опубликованными портами нет (или нет доступа к docker)')));
+  }).catch((e) => mount(box, h('div', { class: 'alert bad' }, e.data?.detail || e.message)));
+  return card('Docker', box, { cls: 'mt', sub: 'порты, опубликованные контейнерами (-p), обходят обычные правила входящих' });
+}
+
+// ---------------------------------------------------------------- исходящие соединения сервера
+async function outbound(view, ctx) {
+  const { charts } = ctx;
+  mount(view, loading());
+  const per = periodPicker('fw-out', '168', () => outbound(view, ctx));
+  const d = await api('/firewall/outbound', { query: periodQuery(per.hours) });
+  destroyAll(charts);
+  const sel = new Set(d.ports.filter(p => !p.allowed && p.n > 0).slice(0, 10).map(p => `${p.dport}/${p.proto}`));
+  const addRules = async () => {
+    const ports = [...sel].map(k => { const [a, b] = k.split('/'); return [Number(a), b]; });
+    if (!ports.length) { toast('Отметьте порты', 'warn'); return; }
+    try {
+      const r = await api('/firewall/outbound/rules', { method: 'POST', body: { ports } });
+      toast(`Добавлено правил: ${r.added.length}. Проверьте их и нажмите «Применить»; затем можно запретить исходящие по умолчанию.`, 'good', '', 9000);
+      go('rules');
+    } catch { /* ошибку показал api() */ }
+  };
+  const cc = chartCard('Исходящие соединения', { sub: 'по часам: соединений в замерах и разных адресатов' });
+  mount(view, h('div', { class: 'row mb', style: { justifyContent: 'space-between', flexWrap: 'wrap' } }, per.el,
+    h('span', { class: 'small muted' }, `Исходящие по умолчанию: ${d.default_out === 'drop' ? 'запрещены' : 'разрешены'}`)),
+  !d.watch ? h('div', { class: 'alert info mb' }, 'Сбор исходящих соединений выключен (Настройки → Журнал и статистика).') : null,
+  h('div', { class: 'grid kpi5' },
+    kpi('Портов', fmtInt(d.ports.length), { foot: `без разрешающего правила: ${d.ports.filter(p => !p.allowed).length}` }),
+    kpi('Программ', fmtInt(d.processes.length)), kpi('Адресатов', fmtInt(d.destinations.length) + (d.destinations.length >= 50 ? '+' : '')),
+    kpi('Стран', fmtInt(d.countries.length)), kpi('Новых адресатов', fmtInt(d.new.length), { cls: d.new.length ? 'warn' : '', foot: 'впервые за период' })),
+  cc.el,
+  h('div', { class: 'grid split mt' },
+    card('Порты назначения', d.ports.length ? h('div', {}, table([
+      { title: '', srTitle: 'Выбрать', render: (p) => can('admin') && !p.allowed ? h('input', { type: 'checkbox', 'aria-label': `Порт ${p.dport}/${p.proto}`, checked: sel.has(`${p.dport}/${p.proto}`), onchange: (e) => { e.target.checked ? sel.add(`${p.dport}/${p.proto}`) : sel.delete(`${p.dport}/${p.proto}`); } }) : null },
+      { title: 'Порт', render: (p) => h('span', {}, h('b', {}, `${p.dport}/${p.proto}`), p.name ? h('span', { class: 'muted small' }, ' ' + p.name) : null) },
+      { title: 'Программы', render: (p) => h('span', { class: 'small' }, p.processes.join(', ') || '—') },
+      { title: 'Адресатов', num: true, render: (p) => fmtInt(p.dsts) }, { title: 'Замеров', num: true, render: (p) => fmtInt(p.n) },
+      { title: 'Правило', render: (p) => p.allowed ? badge('разрешён', 'good') : badge('нет правила', d.default_out === 'drop' ? 'bad' : '') },
+    ], d.ports), can('admin') ? h('div', { class: 'row mt', style: { padding: '0 12px 12px' } }, h('button', { class: 'btn', onclick: addRules }, icon('plus'), 'Создать разрешающие правила для отмеченных')) : null)
+      : empty('Нет данных', 'Исходящие соединения ещё не собраны — замер раз в минуту', null, 'chart'), { flush: !!d.ports.length, sub: 'чтобы запретить исходящие по умолчанию, сначала разрешите нужные порты' }),
+    h('div', {},
+      card('Программы', hbars(d.processes.map(r => ({ label: r.key || '(неизвестно)', value: r.n, extra: `${r.dsts} адр., ${r.ports} порт.` })))),
+      card('Страны', hbars(d.countries.map(r => ({ label: r.key, value: r.n, extra: `${r.dsts} адр.` }))), { cls: 'mt' }))),
+  h('div', { class: 'grid g2 mt' },
+    card('Адресаты', filterable(d.destinations, [
+      { title: 'Адрес', render: (r) => ipLink(r.key) }, { title: '', srTitle: 'Страна', render: (r) => countryTag(r.country) },
+      { title: 'Порт', render: (r) => `${r.dport}/${r.proto}` }, { title: 'Программы', render: (r) => h('span', { class: 'small' }, r.processes || '—') },
+      { title: 'Последний раз', render: (r) => fmtAgo(r.last) },
+    ], ['key', 'processes', 'country'], { placeholder: 'Адрес, программа, страна' }), { flush: true }),
+    card('Новые адресаты', d.new.length ? table([
+      { title: 'Адрес', render: (r) => ipLink(r.key) }, { title: 'Порт', render: (r) => `${r.dport}/${r.proto}` },
+      { title: 'Программа', render: (r) => h('span', { class: 'small' }, r.processes || '—') }, { title: 'Впервые', render: (r) => fmtDate(r.first) },
+    ], d.new) : h('p', { class: 'muted small' }, 'Нет — сервер ходит туда же, куда и раньше'), { flush: !!d.new.length, sub: 'неожиданный новый адресат (особенно от веб-сервера или PHP) — повод проверить сервер' })));
+  const ch = timeChart(cc.canvas, [{ key: 'n', label: 'соединений', color: seriesColor(0), fill: true, first: true }, { key: 'd', label: 'адресатов', color: seriesColor(1) }],
+    { type: 'line', yFmt: fmtInt, int: true, legendEl: cc.legendEl, seconds: false, xFmt: xFmt(3600) });
+  setData(ch, d.series.map(r => r.ts), [d.series.map(r => r.n), d.series.map(r => r.dsts)]);
+  charts.push(ch);
 }
 
 // ---------------------------------------------------------------- проверка

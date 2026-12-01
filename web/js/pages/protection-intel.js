@@ -207,6 +207,11 @@ export async function peersCard() {
           p.prot_mapped || p.prot_dropped ? h('div', { class: 'muted small', title: 'Правила, привязанные к сайтам, сопоставляются по доменам: сайт с тем же доменом на получателе' },
             `правил сайтов: перенесено ${p.prot_mapped || 0}${p.prot_dropped ? `, нет таких сайтов — ${p.prot_dropped}` : ''}`) : null)
           : h('span', { class: 'muted small' }, 'при сохранении') },
+      { title: 'Сетевая защита', render: (p) => !p.netsec ? h('span', { class: 'muted small' }, 'вручную') : p.netsec_error ? h('span', { class: 'bad-text small', title: p.netsec_error }, p.netsec_error.slice(0, 90))
+        : p.netsec_at ? h('span', { class: 'small', title: 'Брандмауэр, fail2ban и IDS/IPS' }, `отправлена ${fmtAgo(p.netsec_at)}`,
+          p.netsec_result ? h('div', { class: 'muted small' }, [p.netsec_result.firewall ? `брандмауэр: ${p.netsec_result.firewall.applied ? (p.netsec_result.firewall.confirmed ? 'применён' : 'применён без подтверждения') : 'сохранён'}` : '',
+            p.netsec_result.fail2ban ? `fail2ban: ${p.netsec_result.fail2ban.applied ? 'применён' : 'сохранён'}` : ''].filter(Boolean).join(', ')) : null)
+          : h('span', { class: 'muted small' }, 'при применении') },
       { title: '', srTitle: 'Действия', render: (p) => h('div', { class: 'row', style: { gap: '6px', flexWrap: 'nowrap' } },
         can('admin') ? h('button', { class: 'btn sm', onclick: () => test(p) }, 'Проверить связь') : null,
         can('operator') ? h('button', { class: 'btn sm', title: p.compare?.at ? `прошлое сравнение ${fmtAgo(p.compare.at)}: различий ${p.compare.total}${p.compare.error ? '; последняя автоматическая проверка: ' + p.compare.error : ''}` : 'Сравнить применённую конфигурацию с этим сервером', onclick: () => compareDlg(p) },
@@ -216,7 +221,8 @@ export async function peersCard() {
       h('button', { class: 'btn', onclick: () => transferDialog(d.peers.filter(p => p.enabled)) }, icon('upload'), 'Перенести сайты…'),
       d.peers.some(p => p.sites) ? h('button', { class: 'btn', title: 'Отправить сайты последней применённой версии ещё раз', onclick: () => push('sites') }, icon('refresh'), 'Синхронизировать сайты') : null,
       h('button', { class: 'btn', onclick: () => push('bans') }, icon('refresh'), 'Отправить блокировки'),
-      h('button', { class: 'btn', onclick: async () => { if (await confirmDlg('Отправить настройки защиты от атак на все серверы? На каждом применится конфигурация с этими настройками (свои правила, привязанные к сайтам, и CrowdSec там останутся свои).', { ok: 'Отправить' })) push('protection'); } }, 'Отправить настройки защиты')] : null }),
+      h('button', { class: 'btn', onclick: async () => { if (await confirmDlg('Отправить настройки защиты от атак на все серверы? На каждом применится конфигурация с этими настройками (свои правила, привязанные к сайтам, и CrowdSec там останутся свои).', { ok: 'Отправить' })) push('protection'); } }, 'Отправить настройки защиты'),
+      d.peers.some(p => p.netsec) ? h('button', { class: 'btn', onclick: async () => { if (await confirmDlg('Отправить брандмауэр, fail2ban и IDS/IPS на серверы с этой отметкой? Правила брандмауэра применятся там с подтверждением (если сервер станет недоступен — откатятся); движок, порты SSH, интерфейс и режим IDS/IPS останутся свои.', { ok: 'Отправить' })) push('netsec'); } }, 'Отправить сетевую защиту') : null] : null }),
     card('Получено от других серверов', d.incoming.length ? table([
       { title: 'Сервер', render: (x) => h('b', {}, x.name) },
       { title: 'Блокировок сейчас', num: true, render: (x) => fmtInt(x.active || 0) },

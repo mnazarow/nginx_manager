@@ -39,13 +39,15 @@ PAGES = [
     ("firewall", "#/firewall", 3500), ("firewall-rules", "#/firewall?tab=rules", 2500),
     ("firewall-guard", "#/firewall?tab=guard", 2000), ("firewall-stats", "#/firewall?tab=stats", 3000),
     ("firewall-analytics", "#/firewall?tab=analytics", 3500), ("firewall-log", "#/firewall?tab=log", 2500),
-    ("firewall-connections", "#/firewall?tab=connections", 2500), ("firewall-check", "#/firewall?tab=check", 2500),
+    ("firewall-connections", "#/firewall?tab=connections", 2500), ("firewall-outbound", "#/firewall?tab=outbound", 3000),
+    ("firewall-check", "#/firewall?tab=check", 2500),
     ("firewall-settings", "#/firewall?tab=settings", 2000),
     ("fail2ban", "#/fail2ban", 3500), ("fail2ban-jails", "#/fail2ban?tab=jails", 2500),
     ("fail2ban-banned", "#/fail2ban?tab=banned", 2500), ("fail2ban-analytics", "#/fail2ban?tab=analytics", 3500),
     ("fail2ban-history", "#/fail2ban?tab=history", 2500), ("fail2ban-filters", "#/fail2ban?tab=filters", 2500),
     ("fail2ban-log", "#/fail2ban?tab=log", 2500), ("fail2ban-settings", "#/fail2ban?tab=settings", 2000),
     ("ids", "#/ids", 3500), ("ids-alerts", "#/ids?tab=alerts", 2500), ("ids-analytics", "#/ids?tab=analytics", 3500),
+    ("ids-traffic", "#/ids?tab=traffic", 3000), ("ids-noise", "#/ids?tab=noise&days=30", 3000),
     ("ids-rules", "#/ids?tab=rules", 2500), ("ids-categories", "#/ids?tab=categories", 2500),
     ("ids-sources", "#/ids?tab=sources", 2500), ("ids-custom", "#/ids?tab=custom", 2000),
     ("ids-perf", "#/ids?tab=perf", 3000), ("ids-settings", "#/ids?tab=settings", 2000),
@@ -62,7 +64,7 @@ SCENES = {"protection-ip", "protection-rule", "protection-ratelimit", "protectio
           *SCROLL, "geo-site", "sites-bulk", "backup-s3", "backup-restore", "backup-settings-restore",
           "site-ip-lists", "ip-bulk-file", "peers-compare", "backup-restore-sites", "trusted-lists",
           "backup-second-storage", "backup-restore-preview", "firewall-rule", "firewall-apply", "netsec-ip", "ids-alert",
-          "ids-rule", "fail2ban-test"}  # снимки с действиями: --only geo-site,sites-bulk или --extras
+          "ids-rule", "fail2ban-test", "ids-profiles"}  # снимки с действиями: --only geo-site,sites-bulk или --extras
 
 
 async def main(a):
@@ -453,7 +455,12 @@ async def netsec_scenes(page, a, only):
         await page.goto(f"{a.url}/#/ids?tab=analytics")
         await page.wait_for_timeout(3000)
         await page.locator(".hbars a.mono").first.click()
-        await modal_shot("netsec-ip", ".modal .facts")
+        await modal_shot("netsec-ip", ".modal .ev-timeline")
+    if not only or "ids-profiles" in only:
+        await page.goto(f"{a.url}/#/ids?tab=categories")
+        await page.wait_for_timeout(2000)
+        await page.locator("button", has_text="Профиль правил").click()
+        await modal_shot("ids-profiles", ".modal .card h3")
     if not only or "ids-alert" in only:
         await page.goto(f"{a.url}/#/ids?tab=alerts")
         await page.wait_for_timeout(2500)

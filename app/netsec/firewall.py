@@ -42,7 +42,8 @@ GUARD_COUNTERS = {"ban": "Блокировки IP панели", "honey": "По�
                   "flags": "Невозможные TCP-флаги", "rpf": "Подмена адреса", "syn": "SYN-флуд",
                   "conn": "Лимит соединений", "ips": "Очередь IPS"}
 MAIN_COUNTERS = {"antilock": "Защита от потери доступа", "policy": "Политика по умолчанию (запрещено)",
-                 "essential": "Служебное (ICMP, DHCP)"}
+                 "essential": "Служебное (ICMP, DHCP)", "docker": "Порты Docker без разрешающего правила"}
+DOCKER_IIF = 'iifname != "docker0" iifname != "br-*"'  # не трогаем обращения контейнеров друг к другу
 PROTO_NAMES = {"6": "TCP", "17": "UDP", "1": "ICMP", "58": "ICMPv6"}
 WELL_KNOWN = {22: "SSH", 25: "SMTP", 53: "DNS", 80: "HTTP", 110: "POP3", 123: "NTP", 143: "IMAP", 443: "HTTPS",
               465: "SMTPS", 587: "Submission", 993: "IMAPS", 995: "POP3S", 3306: "MySQL", 5432: "PostgreSQL",
@@ -367,7 +368,25 @@ def render_guard(ctx: Context) -> str:
         else:
             # SSH и панель — мимо Suricata: зависание IPS не должно отрезать администратора
             L.append(f"    meta l4proto {{ tcp, udp }} th dport != {lp} counter name \"c_ips\" queue num {qn}{flags}")
-    L += ["  }", "}"]
+    L.append("  }")
+    if c.docker_protect and ctx.env.get("docker"):
+        # к опубликованным портам контейнеров трафик идёт через forward (после DNAT), а не input
+        L += ["  chain forward {", "    type filter hook forward priority filter - 5; policy accept;"]
+        if c.trusted_bypass:
+            L += ["    ip saddr @trusted4 accept", "    ip6 saddr @trusted6 accept"]
+        dn = f"ct status dnat {DOCKER_IIF}"
+        drop(f"{dn} ip saddr @ban4", "ban")
+        drop(f"{dn} ip6 saddr @ban6", "ban")
+        drop(f"{dn} ip saddr @honey4", "honey", "honeyhit")
+        drop(f"{dn} ip6 saddr @honey6", "honey", "honeyhit")
+        if f4 or f6:
+            drop(f"{dn} ip saddr @feeds4", "feeds")
+            drop(f"{dn} ip6 saddr @feeds6", "feeds")
+        if gs4 or gs6:
+            drop(f"{dn} ip saddr @geo4", "geo")
+            drop(f"{dn} ip6 saddr @geo6", "geo")
+        L.append("  }")
+    L.append("}")
     return "\n".join(L) + "\n"
 
 
@@ -420,16 +439,25 @@ def _proto_parts(r: FirewallRule) -> str:
     return ""
 
 
+def _docker_proto(r: FirewallRule) -> str:
+    """Порт контейнера — по исходному адресу назначения (до DNAT): номер порта на сервере, как в правиле."""
+    p = _ports_expr(r.ports) if r.proto in ("tcp", "udp", "tcp+udp") else ""
+    l4 = {"tcp": "meta l4proto tcp", "udp": "meta l4proto udp", "tcp+udp": "meta l4proto { tcp, udp }"}.get(r.proto, "")
+    return " ".join(x for x in (l4, f"ct original proto-dst {p}" if p else "") if x)
+
+
 def render_main(ctx: Context) -> str:
     """Таблица политики и правил inet nginx_manager (движок nftables)."""
     c = ctx.cfg
     sets: Dict[str, Tuple[List[str], List[str]]] = {}
     rules_in: List[str] = []
     rules_out: List[str] = []
-    counters: List[str] = list(MAIN_COUNTERS)
+    docker_rules: List[str] = []
+    docker_chain = c.docker_ports == "rules" and bool(ctx.env.get("docker"))
+    counters: List[str] = [k for k in MAIN_COUNTERS if k != "docker" or docker_chain]
     dyn_sets: List[str] = []
     for r in c.rules:
-        if not r.enabled or (r.expires and r.expires <= ctx.now):
+        if not r.active_at(ctx.now):
             continue
         counters.append(f"r_{r.id}")
         target = rules_out if r.direction == "out" else rules_in
@@ -448,6 +476,12 @@ def render_main(ctx: Context) -> str:
                 dests = f"ip daddr {{ {', '.join(d4)} }} "
         verdict = {"allow": "accept", "limit": "accept", "deny": "drop",
                    "reject": "reject with tcp reset" if r.proto == "tcp" else "reject"}[r.action]
+        if r.direction == "in" and c.docker_ports == "rules" and r.proto not in ("icmp",):
+            dproto = _docker_proto(r)
+            for m in _rule_matches(r, ctx, sets):
+                base = " ".join(x for x in (f"ct status dnat ct state new {DOCKER_IIF}", iface.strip(), m, dproto) if x)
+                docker_rules.append(f"    {base} counter name \"c_r_{r.id}\" "
+                                    f"{'accept' if r.action in ('allow', 'limit') else 'drop'}")
         for m in _rule_matches(r, ctx, sets):
             fam6 = m.startswith("ip6 ")
             base = " ".join(x for x in (iface.strip(), m, dests.strip(), proto) if x)
@@ -474,7 +508,7 @@ def render_main(ctx: Context) -> str:
     L = [f"table inet {MAIN} {{"]
     for name in counters:
         L.append(f"  counter c_{name} {{ }}")
-    needed = {s for line in rules_in + rules_out for s in re.findall(r"@(\w+)", line)}
+    needed = {s for line in rules_in + rules_out + docker_rules for s in re.findall(r"@(\w+)", line)}
     if {"trusted4", "trusted6"} & needed:
         t4, t6 = _split_families(ctx.trusted)
         L += _set_decl("trusted4", 4, _elements(t4)) + _set_decl("trusted6", 6, _elements(t6))
@@ -526,6 +560,15 @@ def render_main(ctx: Context) -> str:
             L += ["    meta l4proto { icmp, ipv6-icmp } accept", "    udp dport { 53, 67, 123, 547 } accept",
                   "    tcp dport 53 accept"]
         L += rules_out + ["  }"]
+    if docker_chain:
+        L += ["  chain docker {", "    type filter hook forward priority filter - 1; policy accept;"]
+        L += docker_rules
+        if c.log_dropped:
+            L.append(f"    ct status dnat ct state new {DOCKER_IIF} limit rate {c.log_rate}/second burst "
+                     f"{c.log_rate * 3} packets log prefix \"{LOG_PREFIX}docker \" level info")
+        L += [f"    ct status dnat ct state new {DOCKER_IIF} counter name \"c_docker\" drop", "  }"]
+    elif c.docker_ports == "rules" and not ctx.env.get("docker"):
+        ctx.warnings.append("«Опубликованные порты Docker — только по правилам»: Docker на сервере не найден")
     if c.default_fwd == "drop":
         if ctx.env.get("docker"):
             ctx.warnings.append("На сервере Docker: транзит запрещён — контейнеры могут потерять сеть")
@@ -577,7 +620,7 @@ def ufw_commands(rules: Sequence[FirewallRule], now: float) -> List[List[str]]:
     """Команды ufw для правил панели (каждое правило может стать несколькими: протоколы × адреса)."""
     out: List[List[str]] = []
     for r in rules:
-        if not r.enabled or (r.expires and r.expires <= now) or r.direction not in ("in", "out"):
+        if not r.active_at(now) or r.direction not in ("in", "out"):
             continue
         action = {"allow": "allow", "deny": "deny", "reject": "reject", "limit": "limit"}[r.action]
         protos = {"tcp": ["tcp"], "udp": ["udp"], "tcp+udp": ["tcp", "udp"], "icmp": [None], "any": [None]}[r.proto]
@@ -620,7 +663,7 @@ def ufw_numbered(text: str) -> List[Dict[str, Any]]:
 def firewalld_rich(rules: Sequence[FirewallRule], now: float) -> List[str]:
     out = []
     for r in rules:
-        if not r.enabled or (r.expires and r.expires <= now) or r.direction != "in":
+        if not r.active_at(now) or r.direction != "in":
             continue
         protos = {"tcp": ["tcp"], "udp": ["udp"], "tcp+udp": ["tcp", "udp"], "icmp": ["icmp"], "any": [None]}[r.proto]
         srcs = r.sources or [None]
@@ -659,6 +702,8 @@ class FirewallService:
         self.counters_prev: Dict[str, Tuple[int, int]] = {}
         self.scan: Dict[str, Dict[str, float]] = defaultdict(dict)
         self.drop_buf: Counter = Counter()
+        self.drop_totals: Counter = Counter()  # с запуска панели, по метке — для /metrics
+        self.sched_state: Optional[Dict[str, bool]] = None  # правила с расписанием: id → действует сейчас
         self.last_log_ts = 0.0
         self.kmsg = None
         self.task: Optional[asyncio.Task] = None
@@ -815,6 +860,9 @@ class FirewallService:
         if not ok:
             raise ValueError("Не удалось применить правила:\n" + out)
         outputs = []
+        if ctx.engine != "nftables" and cfg.docker_ports == "rules":
+            ctx.warnings.append(f"«Порты Docker — только по правилам» работает только с движком nftables, сейчас "
+                                f"{ctx.engine}: опубликованные порты контейнеров остаются открытыми")
         if ctx.engine == "ufw":
             outputs.append(self._ufw_reconcile(cfg.rules, cfg))
         elif ctx.engine == "firewalld":
@@ -1037,6 +1085,7 @@ class FirewallService:
             minute = int(ts // 60 * 60)
             cc = geo.country(src) if geo else ""
             self.drop_buf[(minute, tag, src, dport, proto, cc)] += 1
+            self.drop_totals[tag] += 1
             n += 1
             if tag in ("policy", "honey") and dport:
                 self.scan[src][str(dport)] = ts
@@ -1116,9 +1165,13 @@ class FirewallService:
 
     async def run(self) -> None:
         last_counters = 0.0
+        last_clean = time.time() - 3000  # первая чистка — через 10 минут после запуска
         while True:
             try:
                 now = time.time()
+                if now - last_clean >= 3600:
+                    last_clean = now
+                    await asyncio.to_thread(self.cleanup_history)
                 await self.tick_pending()
                 lines = await asyncio.to_thread(self.read_kmsg)
                 if lines:
@@ -1130,6 +1183,9 @@ class FirewallService:
                         await asyncio.to_thread(self.sample_counters)
                     self.flush_drops()
                     self.cleanup_expired_rules()
+                    self.check_schedule(now)
+                    if self.settings().watch_outbound:
+                        await asyncio.to_thread(self.sample_outbound)
                 if self.ban_dirty and not self.pending:
                     self.ban_dirty = False
                     if self.settings().enabled and self.settings().bans_to_firewall:
@@ -1156,10 +1212,135 @@ class FirewallService:
                 self.db.kv_set(KV_APPLIED, cfg.model_dump())
                 self.ban_dirty = True
 
+    def check_schedule(self, now: float) -> List[str]:
+        """Правила с расписанием: если какое-то включилось или выключилось — пересобрать правила (без подтверждения:
+        это те же правила, что уже подтверждены)."""
+        applied = self.db.kv_get(KV_APPLIED)
+        if not applied or not self.settings().enabled:
+            self.sched_state = None
+            return []
+        try:
+            cfg = FirewallSettings.model_validate(applied)
+        except Exception:  # noqa: BLE001
+            return []
+        state = {r.id: r.active_at(now) for r in cfg.rules if r.scheduled}
+        prev, self.sched_state = self.sched_state, state
+        if prev is None or prev == state:
+            return []
+        changed = [r for r in cfg.rules if r.id in state and prev.get(r.id) != state[r.id]]
+        if changed:
+            self.ban_dirty = True
+            self.db.event("info", "firewall", "По расписанию: " + "; ".join(
+                f"«{r.name or r.id}» {'включено' if state[r.id] else 'выключено'}" for r in changed)[:400])
+        return [r.id for r in changed]
+
+    def sample_outbound(self) -> int:
+        """Исходящие соединения сервера (ss): адрес, порт, программа — по часам."""
+        conns = connections(5000)
+        if not conns:
+            return 0
+        listen = {(x["proto"], x["port"]) for x in listening()}
+        geo = self.app.stats.geoip if getattr(self.app, "stats", None) else None
+        hour = int(time.time() // 3600 * 3600)
+        agg: Counter = Counter()
+        cc: Dict[str, str] = {}
+        for c in conns:
+            r = c["remote"]
+            try:
+                a = ipaddress.ip_address(r.split("%")[0])
+            except ValueError:
+                continue
+            if a.is_loopback or (c["proto"], c["lport"]) in listen:
+                continue  # входящие (к нашим портам) и локальные — не исходящие
+            key = (hour, str(a), int(c["rport"] or 0), c["proto"], (c["process"] or "")[:60])
+            agg[key] += 1
+            if str(a) not in cc:
+                cc[str(a)] = (geo.country(str(a)) if geo and a.is_global else "") or ""
+        if agg:
+            self.db.executemany("INSERT INTO fw_out_hour(ts, dst, dport, proto, process, n, country) "
+                                "VALUES(?,?,?,?,?,?,?) ON CONFLICT(ts, dst, dport, proto, process) DO UPDATE SET "
+                                "n=n+excluded.n", [(*k, v, cc.get(k[1], "")) for k, v in agg.items()])
+        return len(agg)
+
+    def outbound(self, start: float, end: float, limit: int = 50) -> Dict[str, Any]:
+        """Куда ходит сервер: по портам, по программам, по адресам; что разрешают правила исходящих."""
+        a, b = int(start) // 3600 * 3600, int(end)
+        cfg = self.settings()
+        ports = self.db.query("SELECT dport, proto, SUM(n) n, COUNT(DISTINCT dst) dsts, GROUP_CONCAT(DISTINCT process) "
+                              "processes FROM fw_out_hour WHERE ts>=? AND ts<? GROUP BY dport, proto ORDER BY n DESC "
+                              "LIMIT ?", (a, b, limit))
+        allowed = [r for r in cfg.rules if r.direction == "out" and r.enabled and r.action in ("allow", "limit")]
+        for r in ports:
+            r["name"] = WELL_KNOWN.get(r["dport"], "")
+            r["processes"] = sorted({x for x in (r["processes"] or "").split(",") if x})[:8]
+            r["allowed"] = any(x.proto in ("any", "tcp+udp", r["proto"]) and
+                               (not x.ports or any(_port_in(pp, [r["dport"]]) for pp in ports_list(x.ports)))
+                               and not (x.sources or x.countries or x.source_set) for x in allowed)
+        return {
+            "watch": cfg.watch_outbound, "default_out": cfg.default_out,
+            "ports": ports,
+            "processes": self.db.query("SELECT process key, SUM(n) n, COUNT(DISTINCT dst) dsts, COUNT(DISTINCT dport) "
+                                       "ports FROM fw_out_hour WHERE ts>=? AND ts<? GROUP BY process ORDER BY n DESC "
+                                       "LIMIT ?", (a, b, limit)),
+            "destinations": self.db.query("SELECT dst key, dport, proto, MAX(country) country, GROUP_CONCAT(DISTINCT "
+                                          "process) processes, SUM(n) n, MIN(ts) first, MAX(ts) last FROM fw_out_hour "
+                                          "WHERE ts>=? AND ts<? GROUP BY dst, dport, proto ORDER BY n DESC LIMIT ?",
+                                          (a, b, limit)),
+            "countries": self.db.query("SELECT country key, SUM(n) n, COUNT(DISTINCT dst) dsts FROM fw_out_hour WHERE "
+                                       "ts>=? AND ts<? AND country!='' GROUP BY country ORDER BY n DESC LIMIT ?",
+                                       (a, b, limit)),
+            "new": self.db.query("SELECT dst key, dport, proto, GROUP_CONCAT(DISTINCT process) processes, MIN(ts) first "
+                                 "FROM fw_out_hour GROUP BY dst, dport, proto HAVING first>=? AND first<? AND "
+                                 "first>(SELECT MIN(ts) FROM fw_out_hour)+86400 ORDER BY first DESC LIMIT ?",
+                                 (a, b, limit)),
+            "series": self.db.query("SELECT ts, SUM(n) n, COUNT(DISTINCT dst) dsts FROM fw_out_hour WHERE ts>=? AND "
+                                    "ts<? GROUP BY ts ORDER BY ts", (a, b)),
+        }
+
+    def outbound_rules(self, ports: Sequence[Tuple[int, str]]) -> List[FirewallRule]:
+        """Разрешающие правила исходящих для выбранных портов (по одному на порт и протокол)."""
+        out = []
+        for port, proto in ports:
+            name = WELL_KNOWN.get(int(port), "")
+            out.append(FirewallRule(name=f"Исходящие {name or port}/{proto}"[:80], direction="out",
+                                    proto=proto if proto in ("tcp", "udp") else "tcp", ports=str(int(port)),
+                                    comment="создано по наблюдению за исходящими соединениями"))
+        return out
+
+    def docker_published(self) -> List[Dict[str, Any]]:
+        """Опубликованные порты контейнеров (docker ps), если Docker установлен."""
+        if not which("docker"):
+            return []
+        code, text = run(["docker", "ps", "--format", "{{.Names}}\t{{.Image}}\t{{.Ports}}"], timeout=15)
+        if code != 0:
+            return []
+        out = []
+        for ln in text.splitlines():
+            name, _, rest = ln.partition("\t")
+            image, _, ports = rest.partition("\t")
+            for m in re.finditer(r"(?:(\[?[0-9a-f.:]*\]?):)?(\d+)(?:-(\d+))?->(\d+)(?:-\d+)?/(tcp|udp)", ports):
+                host = (m.group(1) or "").strip("[]")
+                out.append({"container": name, "image": image, "host": host or "0.0.0.0", "port": int(m.group(2)),
+                            "port_to": int(m.group(3) or m.group(2)), "target": int(m.group(4)),
+                            "proto": m.group(5), "local_only": host.startswith("127.") or host == "::1"})
+        seen, uniq = set(), []
+        for x in out:
+            k = (x["container"], x["port"], x["proto"])
+            if k not in seen:
+                seen.add(k)
+                uniq.append(x)
+        return uniq
+
     def cleanup_history(self) -> None:
         cut = time.time() - self.settings().log_days * 86400
         self.db.execute("DELETE FROM fw_minute WHERE ts<?", (cut,))
         self.db.execute("DELETE FROM fw_drop_minute WHERE ts<?", (cut,))
+        self.db.execute("DELETE FROM fw_out_hour WHERE ts<?", (cut,))
+        from .rollup import rollup
+        try:  # минуты старше двух суток — в часы (все разделы сетевой защиты)
+            rollup(self.db)
+        except Exception:  # noqa: BLE001
+            log.exception("сжатие статистики сетевой защиты")
 
     # ---------------------------------------------------------------- отчёты для интерфейса
     def status(self) -> Dict[str, Any]:
@@ -1172,10 +1353,21 @@ class FirewallService:
                 "guard_loaded": GUARD in tables, "main_loaded": MAIN in tables,
                 "pending": {"deadline": pend["deadline"], "user": pend["user"]} if pend else None,
                 "last_apply": self.last_apply, "applied": bool(self.db.kv_get(KV_APPLIED)),
-                "unapplied": bool(self.db.kv_get(KV_APPLIED)) and self.db.kv_get(KV_APPLIED) != cfg.model_dump(),
+                "unapplied": self.unapplied(cfg),
                 "rules": len(cfg.rules), "rules_enabled": sum(1 for r in cfg.rules if r.enabled),
                 "default_in": cfg.default_in, "ssh_ports": ssh_ports(), "panel_ports": self.panel_ports(),
                 "honey_caught": self.honey_caught()[:200], "kmsg": bool(self.kmsg and self.kmsg > 0)}
+
+    def unapplied(self, cfg: FirewallSettings) -> bool:
+        """Сохранённые настройки отличаются от применённых (применённые — через модель: новые поля после обновления
+        панели получают значения по умолчанию и не считаются изменением)."""
+        applied = self.db.kv_get(KV_APPLIED)
+        if not applied:
+            return False
+        try:
+            return FirewallSettings.model_validate(applied).model_dump() != cfg.model_dump()
+        except Exception:  # noqa: BLE001
+            return True
 
     def honey_caught(self) -> List[Dict[str, Any]]:
         out = []
@@ -1308,7 +1500,7 @@ class FirewallService:
             return {"verdict": "accept", "reason": "защита от потери доступа (SSH и панель открыты всегда)",
                     "rule": "antilock"}
         for r in cfg.rules:
-            if not r.enabled or r.direction != "in" or (r.expires and r.expires <= ctx.now):
+            if r.direction != "in" or not r.active_at(ctx.now):
                 continue
             if r.proto not in ("any", "tcp+udp", proto):
                 continue

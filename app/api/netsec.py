@@ -59,13 +59,19 @@ async def fw_apply(request: Request, body: Dict[str, Any] = Body(default={}), us
     except ValueError as e:
         raise HTTPException(409, str(e))
     audit(request, user, "firewall_apply", res.get("engine", ""), {"warnings": res.get("warnings")})
+    if not res.get("confirm_by"):
+        push_netsec_later(nm)
     return res
 
 
 @router.post("/firewall/confirm")
 async def fw_confirm(request: Request, user=Depends(admin)):
     """Подтвердить применённые правила (иначе — откат по истечении срока)."""
-    return {"ok": _nm(request).firewall.confirm(user["username"])}
+    nm = _nm(request)
+    ok = nm.firewall.confirm(user["username"])
+    if ok:
+        push_netsec_later(nm)
+    return {"ok": ok}
 
 
 @router.post("/firewall/rollback")
@@ -224,6 +230,53 @@ async def fw_external(request: Request, user=Depends(viewer)):
     return ext
 
 
+@router.get("/firewall/outbound")
+async def fw_outbound(request: Request, frm: Optional[float] = Query(None, alias="from"),
+                      to: Optional[float] = Query(None), user=Depends(viewer)):
+    """Исходящие соединения сервера за период (по часам): порты, программы, адреса, страны, новые адреса."""
+    s, e = _period(frm, to)
+    return {**await asyncio.to_thread(_nm(request).firewall.outbound, s, e), "from": s, "to": e}
+
+
+@router.post("/firewall/outbound/rules")
+async def fw_outbound_rules(request: Request, body: Dict[str, Any] = Body(...), user=Depends(admin)):
+    """Добавить разрешающие правила исходящих для портов {ports: [[порт, "tcp"|"udp"], ...]} (без применения;
+    затем можно запретить исходящие по умолчанию)."""
+    nm = _nm(request)
+    raw = body.get("ports") or []
+    try:
+        pairs = [(int(x[0]), str(x[1])) for x in raw if isinstance(x, (list, tuple)) and len(x) == 2]
+    except (TypeError, ValueError):
+        raise HTTPException(400, "ports: [[порт, протокол], ...]")
+    if not pairs or any(not 0 < pt < 65536 or pr not in ("tcp", "udp") for pt, pr in pairs):
+        raise HTTPException(400, "Выберите порты (1–65535, tcp или udp)")
+    rules = nm.firewall.outbound_rules(pairs)
+    cfg = _rules_op(nm, lambda c: c.rules.extend(rules))
+    audit(request, user, "firewall_outbound_rules", "", {"ports": pairs})
+    return {"added": [r.model_dump() for r in rules], "rules": [r.model_dump() for r in cfg.rules]}
+
+
+@router.get("/firewall/docker")
+async def fw_docker(request: Request, user=Depends(viewer)):
+    """Опубликованные порты контейнеров Docker и что с ними сделает брандмауэр (по правилам входящих)."""
+    nm = _nm(request)
+    env = await asyncio.to_thread(nm.firewall.env)
+    pubs = await asyncio.to_thread(nm.firewall.docker_published)
+    cfg = nm.firewall.settings()
+    if pubs and cfg.docker_ports == "rules":
+        ctx = await asyncio.to_thread(nm.firewall.context, cfg)
+        for x in pubs:
+            r = nm.firewall.simulate("198.51.100.7", x["port"], x["proto"], cfg, ctx)
+            x["verdict"] = "accept" if r["verdict"] == "accept" and r.get("rule") not in ("antilock", "policy") else "drop"
+            x["reason"] = r["reason"] if x["verdict"] == "accept" else "нет разрешающего правила для этого порта"
+    elif pubs:
+        for x in pubs:
+            x["verdict"], x["reason"] = ("local", "только на localhost") if x["local_only"] else \
+                ("accept", "открыт всем — так опубликовал Docker")
+    return {"docker": bool(env.get("docker")), "ports": pubs, "mode": cfg.docker_ports,
+            "protect": cfg.docker_protect}
+
+
 @router.post("/firewall/quick")
 async def fw_quick(request: Request, body: Dict[str, Any] = Body(...), user=Depends(admin)):
     """Быстрые действия: открыть порт, закрыть порт, разрешить адрес — правило добавляется в начало и применяется."""
@@ -277,6 +330,7 @@ async def f2b_save(request: Request, body: Dict[str, Any] = Body(...), user=Depe
     except ValueError as e:
         raise HTTPException(409, str(e))
     audit(request, user, "fail2ban_apply", "", {"jails": [j.name for j in cfg.jails], "managed": cfg.managed})
+    push_netsec_later(nm)
     return res
 
 
@@ -464,6 +518,7 @@ async def ids_save(request: Request, body: Dict[str, Any] = Body(...), user=Depe
     except ValueError as e:  # настройки не сохраняются: в панели осталось бы то, чего на сервере нет (например, IPS)
         raise HTTPException(409, str(e))
     audit(request, user, "ids_apply", cfg.mode, {"enabled": cfg.enabled})
+    push_netsec_later(nm)
     return res
 
 
@@ -712,6 +767,56 @@ async def ids_stats(request: Request, frm: Optional[float] = Query(None, alias="
     return {"series": series, "tops": tops, "from": s, "to": e}
 
 
+@router.get("/ids/traffic")
+async def ids_traffic(request: Request, frm: Optional[float] = Query(None, alias="from"),
+                      to: Optional[float] = Query(None), user=Depends(viewer)):
+    """Трафик за период (по часам): TLS-клиенты по JA3, SNI, исходящий TLS и DNS-запросы сервера, NXDOMAIN, похожие
+    на DGA домены, аномалии протоколов. Нужны журналы EVE tls/dns/anomaly (IDS/IPS → Настройки → Журналы)."""
+    s, e = _period(frm, to)
+    nm = _nm(request)
+    nm.ids.flush()
+    return {**await asyncio.to_thread(nm.ids.traffic_report, s, e), "from": s, "to": e}
+
+
+@router.get("/ids/noise")
+async def ids_noise(request: Request, days: int = Query(7, ge=1, le=90), user=Depends(viewer)):
+    """Самые «шумные» правила за N дней: доля срабатываний, источники и советы (подавить, выключить, блокировать)."""
+    nm = _nm(request)
+    nm.ids.flush()
+    return await asyncio.to_thread(nm.ids.noise, days)
+
+
+@router.get("/ids/profiles")
+async def ids_profiles(request: Request, user=Depends(viewer)):
+    """Профили правил: что каждый изменит относительно текущих настроек."""
+    from ..netsec.ids import PROFILES
+    nm = _nm(request)
+
+    def plans():
+        return [nm.ids.profile_plan(k)[1] for k in PROFILES]
+    return await asyncio.to_thread(plans)
+
+
+@router.post("/ids/profile")
+async def ids_profile_apply(request: Request, body: Dict[str, Any] = Body(...), user=Depends(operator)):
+    """Применить профиль правил: {profile: web|quiet|max}. Категории и пороги меняются, правила, включённые и
+    выключенные вручную, и подавления остаются; правила пересобираются в фоне."""
+    nm = _nm(request)
+    try:
+        cfg, diff = await asyncio.to_thread(nm.ids.profile_plan, str(body.get("profile") or ""))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    nm.ids.save(cfg)
+    if diff["sources_on"]:
+        asyncio.get_running_loop().create_task(nm.ids.update(user=user["username"]))
+    else:
+        nm.ids.rebuild_later(user["username"])
+    nm.db.event("info", "ids", f"IDS/IPS: применён профиль правил «{diff['title']}» ({user['username']})",
+                {k: diff[k] for k in ("disable", "enable", "drop", "sources_on")})
+    audit(request, user, "ids_profile", diff["profile"], {k: diff[k] for k in ("disable", "enable", "drop")})
+    return {"ok": True, "queued": True, **diff}
+
+
 @router.post("/ids/install")
 async def ids_install(request: Request, user=Depends(admin)):
     """Установить Suricata (apt; в RHEL-семействе — из EPEL)."""
@@ -742,8 +847,8 @@ async def netsec_summary(request: Request, user=Depends(viewer)):
 
 @router.get("/netsec/ip/{ip}")
 async def netsec_ip(ip: str, request: Request, days: int = 7, user=Depends(viewer)):
-    """Всё об адресе по трём разделам: брандмауэр (отброшенные пакеты), fail2ban (баны), IDS/IPS (срабатывания),
-    а также блокировка и доверие в панели."""
+    """Всё об адресе по всем уровням защиты: брандмауэр (отброшенные пакеты), fail2ban (баны), IDS/IPS
+    (срабатывания), атаки на сайты, блокировка и доверие в панели; единая хронология и оценка угрозы 0–100."""
     import ipaddress as _ip
     try:
         addr = str(_ip.ip_address(ip.strip()))
@@ -771,8 +876,10 @@ async def netsec_ip(ip: str, request: Request, days: int = 7, user=Depends(viewe
         "SELECT country FROM (SELECT country FROM ids_alerts WHERE src_ip=? AND country!='' UNION ALL SELECT country "
         "FROM f2b_bans WHERE ip=? AND country!='' UNION ALL SELECT country FROM fw_drop_minute WHERE src=? AND "
         "country!='') LIMIT 1", (addr, addr, addr)) or ""
+    from ..netsec import timeline
+    tl = await asyncio.to_thread(timeline.build, nm, addr, clamp(days, 365))
     return {"ip": addr, "country": country, "trusted": nm.bans.trusted_entry(addr),
-            "ban": ban, "f2b_now": f2b_now, "firewall": fw, "fail2ban": f2b, "ids": ids, "days": days}
+            "ban": ban, "f2b_now": f2b_now, "firewall": fw, "fail2ban": f2b, "ids": ids, "days": days, **tl}
 
 
 def _in(ip: str, net: str) -> bool:
@@ -781,3 +888,89 @@ def _in(ip: str, net: str) -> bool:
         return _ip.ip_address(ip) in _ip.ip_network(net, strict=False)
     except ValueError:
         return False
+
+
+# =============================================================================
+#  Несколько серверов: приём сетевой защиты
+# =============================================================================
+FW_LOCAL = ("enabled", "engine", "ssh_ports", "anti_lockout", "confirm_seconds", "ipv6", "log_dropped", "log_rate", "docker_ports",
+            "log_days")
+F2B_LOCAL = ("managed", "banaction")
+IDS_LOCAL = ("enabled", "mode", "interface", "home_net", "ips_scope", "ips_ports", "queues", "fail_open", "runmode",
+             "detect_profile", "eve_max_mb", "eve_rotate")
+
+
+def _merge(model, incoming: Any, current, keep) -> Any:
+    if not isinstance(incoming, dict):
+        raise ValueError("нет настроек")
+    return model.model_validate({**incoming, **{k: getattr(current, k) for k in keep}})
+
+
+@router.post("/sync/netsec")
+async def sync_netsec(request: Request, body: Dict[str, Any] = Body(...), user=Depends(admin)):
+    """Принять сетевую защиту другого сервера: {origin, firewall, fail2ban, ids, local_rules}. Настройки, зависящие от
+    сервера, остаются свои; брандмауэр применяется с подтверждением (POST /sync/netsec/confirm)."""
+    nm = _nm(request)
+    origin = body.get("origin") or {}
+    if str(origin.get("id")) == nm.peers.origin()["id"]:
+        raise HTTPException(400, "Это этот же сервер")
+    who = f"сервер «{str(origin.get('name') or '')[:80]}»"
+    res: Dict[str, Any] = {}
+    # брандмауэр
+    try:
+        cur = nm.firewall.settings()
+        cfg = _merge(FirewallSettings, body.get("firewall"), cur, FW_LOCAL)
+        if cfg.enabled and not nm.firewall.pending:
+            r = await nm.firewall.apply(cfg, who, confirm=True)
+            res["firewall"] = {"applied": True, "pending": bool(r.get("confirm_by")), "rules": len(cfg.rules)}
+        else:
+            nm.firewall.save(cfg)
+            res["firewall"] = {"applied": False, "rules": len(cfg.rules),
+                               **({"error": "ждёт подтверждения прежнее применение"} if nm.firewall.pending else {})}
+    except Exception as e:  # noqa: BLE001
+        res["firewall"] = {"error": str(e)[:300]}
+    # fail2ban
+    try:
+        cur = nm.fail2ban.settings()
+        cfg = _merge(Fail2banSettings, body.get("fail2ban"), cur, F2B_LOCAL)
+        if cfg.managed and nm.fail2ban.installed():
+            await nm.fail2ban.apply(cfg, who)
+            res["fail2ban"] = {"applied": True, "jails": len(cfg.jails)}
+        else:
+            nm.fail2ban.save(cfg)
+            res["fail2ban"] = {"applied": False, "jails": len(cfg.jails)}
+    except Exception as e:  # noqa: BLE001
+        res["fail2ban"] = {"error": str(e)[:300]}
+    # IDS/IPS
+    try:
+        cur = nm.ids.settings()
+        cfg = _merge(IdsSettings, body.get("ids"), cur, IDS_LOCAL)
+        sources_changed = [s.model_dump() for s in cfg.sources] != [s.model_dump() for s in cur.sources]
+        nm.ids.save(cfg)
+        text = body.get("local_rules")
+        if isinstance(text, str):
+            await asyncio.to_thread(nm.ids.save_local_rules, text)
+        await asyncio.to_thread(nm.ids.write_threshold, cfg)
+        if cfg.enabled and nm.ids.installed():
+            nm.ids.rebuild_later(who) if not sources_changed else asyncio.get_running_loop().create_task(
+                nm.ids.update(user=who))
+        res["ids"] = {"saved": True, "rules_rebuild": bool(cfg.enabled), "sources_updated": sources_changed}
+    except Exception as e:  # noqa: BLE001
+        res["ids"] = {"error": str(e)[:300]}
+    nm.db.event("info", "firewall", f"Сетевая защита получена: {who}",
+                {k: v for k, v in res.items() if isinstance(v, dict)})
+    audit(request, user, "netsec_receive", str(origin.get("name") or ""), res)
+    return res
+
+
+@router.post("/sync/netsec/confirm")
+async def sync_netsec_confirm(request: Request, body: Dict[str, Any] = Body(default={}), user=Depends(admin)):
+    """Подтвердить правила брандмауэра, применённые по запросу другого сервера (сам запрос — доказательство связи)."""
+    nm = _nm(request)
+    return {"ok": nm.firewall.confirm(f"сервер «{str((body.get('origin') or {}).get('name') or '')[:80]}»")}
+
+
+def push_netsec_later(nm) -> None:
+    """После применения здесь — отправить серверам, у которых включена «Брандмауэр, fail2ban, IDS/IPS»."""
+    if any(p.enabled and getattr(p, "netsec", False) for p in nm.panel().peers):
+        asyncio.get_running_loop().create_task(asyncio.to_thread(nm.peers.push_netsec))

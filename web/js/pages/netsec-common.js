@@ -73,7 +73,7 @@ export const sevBadge = (s) => badge((SEV[s] || SEV[3])[0], (SEV[s] || SEV[3])[1
 export const TAG_TITLES = {
   policy: 'Политика по умолчанию', ban: 'Блокировки IP', honey: 'Порт-ловушка', honeyhit: 'Пойман ловушкой', feeds: 'Списки угроз',
   geo: 'Запрет стран', invalid: 'Некорректные пакеты', flags: 'Неверные TCP-флаги', rpf: 'Подмена адреса', syn: 'SYN-флуд',
-  conn: 'Лимит соединений', ips: 'IPS',
+  conn: 'Лимит соединений', ips: 'IPS', docker: 'Порт Docker',
 };
 export const tagTitle = (t) => TAG_TITLES[t] || (t && t.startsWith('r_') ? 'Правило ' + t.slice(2) : t);
 
@@ -96,15 +96,43 @@ export async function openNetIp(ip) {
     } }, icon('check'), 'Снять бан fail2ban') : null,
     h('a', { class: 'btn sm', href: `#/ids?tab=alerts&ip=${encodeURIComponent(d.ip)}`, onclick: () => m.close() }, icon('list'), 'Срабатывания IDS'),
     h('a', { class: 'btn sm', href: `#/firewall?tab=log&src=${encodeURIComponent(d.ip)}`, onclick: () => m.close() }, icon('list'), 'Журнал брандмауэра'));
+  const th = d.threat || { score: 0, level: 'none', parts: [] };
+  const thKind = th.level === 'high' ? 'bad' : th.level === 'medium' ? 'warn' : th.level === 'trusted' ? 'good' : '';
+  const threatBox = h('div', { class: 'row mb', style: { gap: '16px', alignItems: 'flex-start', flexWrap: 'wrap' } },
+    h('div', { style: { minWidth: '140px' } },
+      h('div', { class: 'small muted' }, 'Оценка угрозы'),
+      h('div', { style: { fontSize: '28px', fontWeight: 600 } }, String(th.score), h('span', { class: 'small muted', style: { fontWeight: 400 } }, ' из 100')),
+      badge({ high: 'высокая', medium: 'средняя', low: 'низкая', none: 'нет признаков', trusted: 'доверенный' }[th.level] || th.level, thKind)),
+    th.parts.length ? h('ul', { class: 'small', style: { margin: 0, paddingLeft: '18px', flex: '1 1 260px' } },
+      th.parts.map(x => h('li', {}, x.points ? h('b', {}, `+${x.points} `) : null, x.text))) : h('div', { class: 'small muted', style: { flex: '1 1 260px' } }, 'Ни один уровень защиты не замечал этот адрес за период'));
+  const LAYER_KIND = { firewall: '', fail2ban: 'warn', ids: 'bad', web: 'info', ban: 'bad' };
+  const tlBox = h('div', {});
+  let layer = '';
+  const drawTl = () => {
+    const rows = (d.timeline || []).filter(x => !layer || x.layer === layer);
+    mount(tlBox, rows.length ? h('ol', { class: 'ev-timeline', 'aria-label': 'Хронология событий адреса' }, rows.slice(0, 200).map(x => h('li', { class: 'ev-item' },
+      h('div', { class: 'ev-when small muted', title: fmtDate(x.ts) }, x.hour ? `${fmtDate(x.ts)} (за час)` : fmtDate(x.ts)),
+      h('div', {}, badge(d.layer_titles?.[x.layer] || x.layer, LAYER_KIND[x.layer] || ''), ' ', x.severity === 1 ? sevBadge(1) : null, ' ',
+        x.sid ? h('a', { href: `#/ids?tab=rules&sid=${x.sid}`, onclick: () => m.close() }, x.title) : h('span', {}, x.title),
+        x.detail ? h('div', { class: 'small muted' }, x.detail) : null))))
+      : h('p', { class: 'muted small' }, 'Событий нет'));
+  };
+  drawTl();
+  const layerOpts = [['', 'Все']].concat(Object.keys(d.layers || {}).map(k => [k, `${d.layer_titles?.[k] || k} (${fmtInt(d.layers[k])})`]));
   mount(body,
+    threatBox,
     h('dl', { class: 'facts mb' },
       h('dt', {}, 'Страна'), h('dd', {}, d.country ? countryTag(d.country) : '—'),
+      d.first ? [h('dt', {}, 'Впервые / последний раз'), h('dd', {}, `${fmtDate(d.first)} — ${fmtAgo(d.last)}`)] : null,
       h('dt', {}, 'Доверенный'), h('dd', {}, d.trusted ? h('b', { class: 'good-text' }, `да (${d.trusted})`) : 'нет'),
       h('dt', {}, 'Блокировка панели'), h('dd', {}, d.ban ? h('span', { class: 'bad-text' }, `${d.ban.net}: ${d.ban.reason || '—'}${d.ban.expires_at ? ', до ' + fmtDate(d.ban.expires_at) : ', бессрочно'}`) : 'нет'),
       h('dt', {}, 'Fail2ban сейчас'), h('dd', {}, d.f2b_now.length ? h('span', { class: 'bad-text' }, d.f2b_now.map(b => `${b.jail}${b.until ? ' до ' + fmtDate(b.until) : ''}`).join(', ')) : 'не забанен'),
       h('dt', {}, `За ${d.days} дней`), h('dd', {}, `брандмауэр отбросил ${fmtInt(fwTotal)} пакетов, fail2ban банил ${fmtInt(d.fail2ban.length)} раз, IDS/IPS сработала ${fmtInt(idsTotal)} раз`)),
     actions,
-    h('h3', {}, 'IDS/IPS'),
+    h('div', { class: 'row', style: { justifyContent: 'space-between', alignItems: 'center' } }, h('h3', {}, 'Хронология'),
+      layerOpts.length > 2 ? segmented(layerOpts, '', (v) => { layer = v; drawTl(); }) : null),
+    tlBox,
+    h('h3', { class: 'mt' }, 'IDS/IPS'),
     d.ids.length ? table([
       { title: 'Правило', render: (r) => h('a', { href: `#/ids?tab=rules&sid=${r.sid}`, onclick: () => m.close() }, r.msg || `sid ${r.sid}`) },
       { title: 'Важность', render: (r) => sevBadge(r.severity) }, { title: 'Раз', num: true, render: (r) => fmtInt(r.n) },

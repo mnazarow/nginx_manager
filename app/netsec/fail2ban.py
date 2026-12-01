@@ -502,6 +502,9 @@ class Fail2banService:
             code, out = run(["systemctl", "enable", "--now", "fail2ban"], timeout=120)
         else:
             code, out = self.client("start", timeout=60)
+            if code != 0 and "socket exists" in out:
+                # после сбоя или перезапуска контейнера остался файл сокета — -x удаляет его и запускает сервер
+                code, out = self.client("-x", "start", timeout=60)
         return code == 0, out
 
     def control(self, action: str, jail: str = "") -> Tuple[bool, str]:
@@ -551,6 +554,8 @@ class Fail2banService:
         if code != 0:
             raise ValueError(_short(out))
         self.cache = (0.0, {})
+        if self.settings().to_panel_bans:
+            self.unmirror(ip)
         return out.strip()
 
     def unban_all(self) -> str:
@@ -719,6 +724,8 @@ class Fail2banService:
         self.db.executemany("INSERT OR IGNORE INTO f2b_bans(jail, ip, ts, bantime, bancount, country, failures, "
                             "matches) VALUES(?,?,?,?,?,?,?,?)", out)
         self.db.kv_set("f2b_last_ban", max(r[2] for r in out))
+        if cfg.to_panel_bans and getattr(self.app, "bans", None):
+            self.mirror_bans(out)
         for jail, ip, ts, bantime, bancount, cc, failures, _m in out[-50:]:
             if cfg.notify_bans or jail in notify_jails:
                 dur = "навсегда" if bantime < 0 else f"на {max(1, bantime // 60)} мин"
@@ -726,6 +733,32 @@ class Fail2banService:
                               f"({failures} попыток{', бан №' + str(bancount) if bancount > 1 else ''})",
                               {"ip": ip, "jail": jail})
         return len(out)
+
+    def mirror_bans(self, rows: Sequence[Tuple]) -> int:
+        """Действующие баны fail2ban → «Блокировки IP» панели (сайты, брандмауэр, другие серверы)."""
+        now = time.time()
+        n = 0
+        for jail, ip, ts, bantime, bancount, cc, failures, _m in rows:
+            if bantime >= 0 and ts + bantime <= now:
+                continue  # уже истёк (история при первом чтении базы fail2ban)
+            minutes = None if bantime < 0 else max(1, int((ts + bantime - now) // 60))
+            try:
+                self.app.bans.add(ip, minutes, f"fail2ban: {jail}" + (f" ({failures} попыток)" if failures else ""),
+                                  source="auto",
+                                  rule="fail2ban", details={"jail": jail, "bancount": bancount}, country=cc)
+                n += 1
+            except ValueError:
+                pass  # доверенный или адрес самого сервера
+        return n
+
+    def unmirror(self, ip: str) -> None:
+        """Разбан в fail2ban снимает и блокировку панели, пришедшую из fail2ban (не ручную и не другие)."""
+        bans = getattr(self.app, "bans", None)
+        if bans is None:
+            return
+        for r in self.db.query("SELECT id, net FROM bans WHERE rule='fail2ban' AND source='auto'"):
+            if r["net"].split("/")[0] == ip.split("/")[0]:
+                bans.remove(r["id"])
 
     def sample_status(self) -> None:
         if not self.installed() or not self.running():

@@ -102,7 +102,7 @@ if [ -f /etc/systemd/system/suricata.service.d/nginx-manager.conf ] || [ -f /etc
     rm -f /etc/systemd/system/suricata.service.d/nginx-manager.conf
     rmdir /etc/systemd/system/suricata.service.d 2>/dev/null || true
   fi
-  rm -f /etc/suricata/nginx-manager.yaml
+  rm -f /etc/suricata/nginx-manager.yaml /etc/logrotate.d/nginx-manager-suricata
   ok "Suricata остановлена (её настраивала панель); запуск с собственными настройками: systemctl enable --now suricata"
 fi
 has_systemd && systemctl daemon-reload

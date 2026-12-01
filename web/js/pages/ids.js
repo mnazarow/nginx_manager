@@ -9,8 +9,8 @@ import { timeChart, setData, chartCard, destroyAll, seriesColor, css, barChart }
 import { can } from '../app.js';
 import { periodPicker, periodQuery, stepLabel, xFmt, dowHeatmap, svcState, ipLink, sevBadge, fmtDurShort } from './netsec-common.js';
 
-const TABS = [['overview', 'Обзор'], ['alerts', 'Срабатывания'], ['analytics', 'Аналитика'], ['rules', 'Правила'], ['categories', 'Категории'],
-  ['sources', 'Источники и обновление'], ['custom', 'Свои правила и подавления'], ['perf', 'Производительность'], ['settings', 'Настройки']];
+const TABS = [['overview', 'Обзор'], ['alerts', 'Срабатывания'], ['analytics', 'Аналитика'], ['traffic', 'Трафик'], ['noise', 'Шум'], ['rules', 'Правила'],
+  ['categories', 'Категории и профили'], ['sources', 'Источники и обновление'], ['custom', 'Свои правила и подавления'], ['perf', 'Производительность'], ['settings', 'Настройки']];
 const STATE_LABEL = { on: 'включено', off: 'выключено', drop: 'блокировать', alert: 'записывать' };
 const SEV_COLORS = () => ({ 1: css('--critical'), 2: css('--warning'), 3: css('--s1') });
 const go = (tab, extra = '') => { location.hash = `#/ids?tab=${tab}${extra}`; };
@@ -29,7 +29,7 @@ export async function render(root, c) {
       h('div', { class: 'row' }, h('a', { class: 'btn ghost', href: '#/docs?p=22-ids.md' }, icon('book'), 'Как это работает'), controls(st))),
     stateBanner(st),
     tabs(TABS.map(([id, label]) => ({ id, label })), tab, (t) => go(t)), view);
-  const R = { overview, alerts, analytics, rules, categories, sources, custom, perf, settings }[tab] || overview;
+  const R = { overview, alerts, analytics, traffic, noise, rules, categories, sources, custom, perf, settings }[tab] || overview;
   await R(view, ctx);
   return () => destroyAll(charts);
 }
@@ -50,6 +50,9 @@ function controls(st) {
 }
 
 function stateBanner(st) {
+  if (st.instances > 1) {
+    return h('div', { class: 'alert warn mb' }, h('b', {}, `Запущено экземпляров Suricata: ${st.instances}. `), 'Каждое событие записывается несколько раз. Нажмите «Перезапустить» — панель остановит все и запустит один.');
+  }
   if (!st.installed) {
     return h('div', { class: 'alert warn mb' }, h('b', {}, 'Suricata не установлена. '), 'Установите её — панель настроит сеть, скачает правила и запустит проверку. ',
       can('admin') ? h('button', { class: 'btn sm primary', onclick: async (e) => {
@@ -251,6 +254,104 @@ async function analytics(view, ctx) {
   charts.push(ch, barChart(c2.canvas, t.ports.slice(0, 12).map(r => `${r.key}/${(r.proto || '').toLowerCase()}`), t.ports.slice(0, 12).map(r => r.n), { fmt: fmtInt, int: true, color: seriesColor(2) }));
 }
 
+// ---------------------------------------------------------------- трафик: JA3, SNI, DNS и исходящий TLS сервера, аномалии
+async function traffic(view, ctx) {
+  mount(view, loading());
+  const per = periodPicker('ids-tr', '24', () => traffic(view, ctx));
+  const t = await api('/ids/traffic', { query: periodQuery(per.hours) });
+  const need = ['tls', 'dns', 'anomaly'].filter(x => !(t.enabled_types || []).includes(x));
+  const bars = (rows, opts = {}) => rows.length ? hbars(rows.map(r => ({ label: r.key, value: r.n, extra: opts.extra ? opts.extra(r) : '', title: opts.title ? opts.title(r) : '' })), { labelFmt: opts.labelFmt || ((x) => x) })
+    : h('p', { class: 'muted small' }, opts.empty || 'Нет данных за период');
+  const share = (k) => t[k + '_total'] ? `${fmtInt(t[k + '_total'])} событий, ${fmtInt(t[k + '_keys'])} разных` : 'нет событий';
+  mount(view, h('div', { class: 'row mb' }, per.el),
+    need.length ? h('div', { class: 'alert info mb' }, `Для полной картины включите журналы EVE: ${need.join(', ')} (вкладка «Настройки» → «Журналы и хранение»). Отпечатки JA3 собираются, когда включён журнал TLS.`) : null,
+    h('div', { class: 'grid kpi5' },
+      kpi('TLS-клиентов (JA3)', fmtInt(t.ja3_keys || 0), { foot: `новых за период: ${fmtInt((t.new_ja3 || []).length)}` }),
+      kpi('Имён SNI', fmtInt(t.sni_keys || 0), { foot: `чужих: ${fmtInt(t.sni.filter(r => !r.ours && r.key !== '(без SNI)').length)} из первых ${t.sni.length}` }),
+      kpi('DNS-запросов сервера', fmtInt(t.dns_total || 0), { foot: `${fmtInt(t.dns_keys || 0)} доменов` }),
+      kpi('NXDOMAIN', fmtInt(t.nxdomain_total || 0), { cls: t.nxdomain_total > 100 ? 'warn' : '' }),
+      kpi('Похожи на DGA', fmtInt(t.dga.length), { cls: t.dga.length ? 'warn' : '', foot: 'сгенерированные имена доменов' })),
+    h('div', { class: 'grid g3 mt' },
+      card('Отпечатки TLS-клиентов (JA3)', bars(t.ja3, { labelFmt: (x) => h('span', { class: 'mono small' }, x.slice(0, 16) + '…'), extra: (r) => r.extra.sni || '', title: (r) => r.extra.string || '' }), { sub: share('ja3') + ' — одинаковый отпечаток у одного инструмента (браузер, curl, сканер)' }),
+      card('Запрошенные имена (SNI)', t.sni.length ? table([
+        { title: 'Имя', render: (r) => h('span', {}, r.key, r.ours ? null : h('span', { style: { marginLeft: '6px' } }, badge(r.key === '(без SNI)' ? 'по IP' : 'не наш', 'warn'))) },
+        { title: 'Раз', num: true, render: (r) => fmtInt(r.n) },
+      ], t.sni.slice(0, 15)) : bars([]), { flush: !!t.sni.length, sub: 'чужие имена и обращения по IP — обычно сканеры' }),
+      card('Аномалии протоколов', bars(t.anomaly, { extra: (r) => r.extra.type || '' }), { sub: share('anomaly') })),
+    h('div', { class: 'grid g3 mt' },
+      card('DNS-запросы сервера', bars(t.dns, { extra: (r) => r.extra.rrtype || '' }), { sub: 'какие домены запрашивает сам сервер' }),
+      card('Несуществующие домены (NXDOMAIN)', bars(t.nxdomain), { sub: 'много NXDOMAIN — опечатка в настройках или вредонос перебирает адреса' }),
+      card('Исходящие TLS-соединения', bars(t.tls_out, { extra: (r) => r.extra.dst || '' }), { sub: 'куда сервер подключается по TLS' })),
+    h('div', { class: 'grid g2 mt' },
+      card('Похожие на сгенерированные домены (DGA)', t.dga.length ? table([
+        { title: 'Домен', render: (r) => h('span', { class: 'mono small' }, r.key) },
+        { title: 'Что видно', render: (r) => r.kinds.map(k => k === 'nxdomain' ? 'NXDOMAIN' : 'запрос сервера').join(', ') },
+        { title: 'Похожесть', num: true, render: (r) => badge(String(r.score), r.score >= 80 ? 'bad' : 'warn') }, { title: 'Раз', num: true, render: (r) => fmtInt(r.n) },
+      ], t.dga) : h('p', { class: 'muted small' }, 'Не найдено'), { flush: !!t.dga.length, sub: 'длинные случайные имена — признак вредоноса на сервере; проверьте процессы, которые их запрашивают' }),
+      card('Впервые за период', (t.new_out || []).length || (t.new_ja3 || []).length ? table([
+        { title: 'Что', render: (r) => r.kind ? (r.kind === 'dns' ? 'DNS-запрос' : 'TLS наружу') : 'отпечаток JA3' },
+        { title: 'Значение', render: (r) => h('span', { class: 'mono small' }, r.key) }, { title: 'Впервые', render: (r) => fmtDate(r.first) },
+      ], [...(t.new_out || []), ...(t.new_ja3 || []).map(x => ({ ...x, kind: '' }))].slice(0, 20)) : h('p', { class: 'muted small' }, 'Ничего нового'), { flush: !!((t.new_out || []).length || (t.new_ja3 || []).length), sub: 'новые адресаты сервера и новые TLS-клиенты' })));
+}
+
+// ---------------------------------------------------------------- шум: правила, дающие больше всего срабатываний
+async function noise(view, ctx) {
+  mount(view, loading());
+  const days = Number((ctx.c.params || {}).days) || 7;
+  const r = await api('/ids/noise', { query: { days } });
+  const ro = !can('operator');
+  const act = async (x, a) => {
+    try {
+      if (a.action === 'suppress') await api('/ids/suppress', { method: 'POST', body: { sid: x.sid, track: 'by_src', ip: a.ip, comment: 'по совету вкладки «Шум»' } });
+      else if (a.action === 'off') await api(`/ids/rules/${x.sid}`, { method: 'POST', body: { state: 'off' } });
+      else if (a.action === 'drop') await api(`/ids/rules/${x.sid}`, { method: 'POST', body: { state: 'drop' } });
+      else if (a.action === 'category_off') await api('/ids/categories', { method: 'POST', body: { category: a.category, state: 'off' } });
+      toast('Готово — правила обновятся в течение минуты', 'good');
+      go('noise', `&days=${days}`);
+    } catch { /* ошибку показал api() */ }
+  };
+  const LBL = { suppress: (a) => `Подавить для ${a.ip}`, off: () => 'Выключить правило', category_off: () => 'Выключить категорию', drop: () => 'Блокировать' };
+  mount(view, h('div', { class: 'row mb', style: { justifyContent: 'space-between', flexWrap: 'wrap' } },
+    segmented([['1', 'Сутки'], ['7', 'Неделя'], ['30', 'Месяц']], String(days), (v) => go('noise', `&days=${v}`)),
+    h('span', { class: 'small muted' }, r.total ? `Всего срабатываний: ${fmtInt(r.total)}; три самых частых правила — ${Math.round(r.top_share * 100)}%` : '')),
+  r.top_share >= 0.6 && r.total >= 100 ? h('div', { class: 'alert warn mb' }, 'Несколько правил дают большую часть срабатываний: важные события теряются в шуме. Посмотрите советы ниже — подавление для своих адресов или выключение информационных правил обычно убирает шум без потери защиты.') : null,
+  card('Самые частые правила', r.rules.length ? table([
+    { title: 'Правило', render: (x) => h('div', {}, h('a', { href: '#', onclick: (e) => { e.preventDefault(); openRule(x.sid); } }, x.msg), h('div', { class: 'small muted' }, `sid ${x.sid} · ${x.category || '—'}`), x.disabled ? badge('выключено', '') : null) },
+    { title: 'Важность', render: (x) => sevBadge(x.severity) },
+    { title: 'Доля', num: true, render: (x) => h('b', {}, `${(x.share * 100).toFixed(1)}%`) },
+    { title: 'Раз', num: true, render: (x) => fmtInt(x.n) },
+    { title: 'Источников', num: true, render: (x) => h('span', { title: x.top_sources.map(s => `${s.ip}: ${s.n}`).join('\n') }, fmtInt(x.sources)) },
+    { title: 'Совет', render: (x) => x.advice.length ? h('div', {}, x.advice.map(a => h('div', { class: 'small', style: { marginBottom: '4px' } }, a.text,
+      ro ? null : h('button', { class: 'btn sm', style: { marginLeft: '6px' }, onclick: () => act(x, a) }, LBL[a.action](a))))) : h('span', { class: 'muted small' }, '—') },
+  ], r.rules) : empty('Срабатываний нет', 'За период правила не срабатывали', null, 'shield'), { flush: !!r.rules.length, sub: 'по числу срабатываний; советы — что можно сделать, не теряя защиты' }));
+}
+
+// ---------------------------------------------------------------- профили правил
+async function profileDialog(ctx) {
+  const body = h('div', {}, loading());
+  const m = modal({ title: 'Профиль правил', size: 'lg', body, footer: [h('button', { class: 'btn', onclick: () => m.close() }, 'Закрыть')] });
+  let plans;
+  try { plans = await api('/ids/profiles', { silent: true }); } catch (e) { mount(body, h('div', { class: 'alert bad' }, e.data?.detail || e.message)); return; }
+  const CH = { drop_severity: 'блокировать в IPS по важности', autoban_severity: 'важность для автоблокировки', autoban_count: 'срабатываний до автоблокировки', notify_severity: 'уведомлять о важности' };
+  mount(body, h('p', { class: 'small muted' }, 'Профиль меняет набор включённых и блокирующих категорий и пороги автоматики. Правила, которые вы включили или выключили вручную, и подавления остаются.'),
+    plans.map(p => h('div', { class: 'card mb', style: { padding: '12px 14px' } },
+      h('div', { class: 'row', style: { justifyContent: 'space-between', alignItems: 'flex-start', gap: '12px' } },
+        h('div', {}, h('h3', { style: { margin: '0 0 4px' } }, p.title), h('p', { class: 'small', style: { margin: 0 } }, p.description)),
+        can('operator') ? h('button', { class: 'btn primary', onclick: async (e) => {
+          e.currentTarget.disabled = true;
+          try { await api('/ids/profile', { method: 'POST', body: { profile: p.profile } }); toast(`Профиль «${p.title}» применён — правила пересобираются`, 'good'); m.close(); go('categories'); }
+          catch { e.currentTarget.disabled = false; }
+        } }, 'Применить') : null),
+      h('div', { class: 'small muted mt' },
+        p.disable.length || p.enable.length || p.drop.length || p.sources_on.length || Object.keys(p.changes).length ? [
+          p.disable.length ? h('div', {}, `Выключит категорий: ${p.disable.length} (${fmtInt(p.rules_off)} правил${p.alerts_7d_removed ? `, за неделю они сработали ${fmtInt(p.alerts_7d_removed)} раз` : ''})`) : null,
+          p.enable.length ? h('div', {}, `Включит категорий: ${p.enable.length} (${fmtInt(p.rules_on)} правил)`) : null,
+          p.drop.length ? h('div', {}, `Блокирующих категорий добавит: ${p.drop.length}`) : null,
+          p.sources_on.length ? h('div', {}, `Включит источники: ${p.sources_on.join(', ')}`) : null,
+          Object.entries(p.changes).map(([k, [a, b]]) => h('div', {}, `${CH[k] || k}: ${a} → ${b}`))]
+          : h('div', { class: 'good-text' }, 'Совпадает с текущими настройками')))));
+}
+
 // ---------------------------------------------------------------- правила
 async function rules(view, ctx) {
   const p = ctx.c.params || {};
@@ -310,7 +411,9 @@ async function categories(view, ctx) {
     catch { /* ошибку показал api() */ }
   };
   const total = rows.reduce((a, r) => a + r.total, 0);
-  mount(view, h('p', { class: 'small muted' }, `Категорий: ${rows.length}, правил: ${fmtInt(total)}. Выключенная категория не проверяется совсем (экономит память и процессор); «блокировать» — все её правила блокируют в режиме IPS.`),
+  mount(view, h('div', { class: 'row mb', style: { justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' } },
+    h('p', { class: 'small muted', style: { margin: 0 } }, `Категорий: ${rows.length}, правил: ${fmtInt(total)}. Выключенная категория не проверяется совсем (экономит память и процессор); «блокировать» — все её правила блокируют в режиме IPS.`),
+    h('button', { class: 'btn', onclick: () => profileDialog(ctx) }, icon('sliders'), 'Профиль правил…')),
     card('Категории правил', table([
       { title: 'Категория', render: (c) => h('div', {}, h('a', { href: `#/ids?tab=rules&category=${encodeURIComponent(c.category)}` }, c.title), h('div', { class: 'small muted' }, c.category)) },
       { title: 'Правил', num: true, render: (c) => `${fmtInt(c.enabled)} / ${fmtInt(c.total)}` },

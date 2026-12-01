@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 import json
 import time
 
@@ -37,6 +38,8 @@ def _sleeps(monkeypatch, n):
     real = asyncio.sleep
 
     async def fake(sec, *a):
+        if threading.current_thread() is not threading.main_thread():
+            return await real(sec, *a)  # фоновые циклы панели из других тестов (TestClient держит свой поток)
         calls.append(sec)
         if len(calls) > n:
             raise Stop()

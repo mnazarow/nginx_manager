@@ -120,7 +120,56 @@ class FirewallRule(Model):
                   help="Пакеты, попавшие под правило, — в журнал брандмауэра (не больше 10 в секунду)")
     expires: Optional[float] = F(None, label="Действует до", ui="expires",
                                  help="Временное правило удаляется само; пусто — постоянно")
+    days: List[Literal["mon", "tue", "wed", "thu", "fri", "sat", "sun"]] = F(
+        factory=list, label="Дни недели", adv=True,
+        labels={"mon": "Пн", "tue": "Вт", "wed": "Ср", "thu": "Чт", "fri": "Пт", "sat": "Сб", "sun": "Вс"},
+        help="Расписание: правило действует только в эти дни (по времени сервера). Пусто — каждый день")
+    time_from: str = F("", label="Действует с", ph="09:00", adv=True,
+                       help="Часы действия правила (время сервера). Пусто — круглые сутки. «22:00 — 06:00» — ночью")
+    time_to: str = F("", label="Действует до (время)", ph="18:00", adv=True)
     comment: str = F("", label="Комментарий", max_length=200, adv=True)
+
+    @field_validator("time_from", "time_to")
+    @classmethod
+    def _t(cls, v):
+        v = (v or "").strip()
+        if not v:
+            return ""
+        m = re.fullmatch(r"(\d{1,2})(?::(\d{2}))?", v)
+        if not m or int(m.group(1)) > 24 or int(m.group(2) or 0) > 59 or (int(m.group(1)) == 24 and int(m.group(2) or 0)):
+            raise V.ValidationError("Время — ЧЧ:ММ, например 09:00")
+        return f"{int(m.group(1)):02d}:{int(m.group(2) or 0):02d}"
+
+    @field_validator("days")
+    @classmethod
+    def _d(cls, v):
+        order = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+        return sorted(set(v or []), key=order.index)
+
+    @property
+    def scheduled(self) -> bool:
+        return bool(self.days or self.time_from or self.time_to)
+
+    def active_at(self, now: float) -> bool:
+        """Действует ли правило в момент now: включено, не истекло, попадает в дни и часы расписания."""
+        if not self.enabled or (self.expires and self.expires <= now):
+            return False
+        if not self.scheduled:
+            return True
+        import datetime as _dt
+        t = _dt.datetime.fromtimestamp(now)
+        cur = t.hour * 60 + t.minute
+        a = _mins(self.time_from) if self.time_from else 0
+        b = _mins(self.time_to) if self.time_to else 24 * 60
+        day = t.weekday()
+        if a <= b:
+            in_time = a <= cur < b
+        else:  # через полночь: «22:00 — 06:00»; после полуночи — это ещё вчерашнее окно
+            in_time = cur >= a or cur < b
+            if cur < b:
+                day = (day - 1) % 7
+        days = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+        return in_time and (not self.days or days[day] in self.days)
 
     @field_validator("ports")
     @classmethod
@@ -152,7 +201,14 @@ class FirewallRule(Model):
             self.ports = ""
         if self.action == "limit" and self.direction != "in":
             raise V.ValidationError("Ограничение числа соединений — только для входящих")
+        if (self.time_from or self.time_to) and self.time_from == self.time_to and self.time_from:
+            raise V.ValidationError("Время начала и конца совпадают")
         return self
+
+
+def _mins(hhmm: str) -> int:
+    h, _, m = hhmm.partition(":")
+    return int(h) * 60 + int(m or 0)
 
 
 FIREWALL_TABS = [("main", "Основное"), ("guard", "Защита"), ("log", "Журнал и статистика")]
@@ -179,6 +235,16 @@ class FirewallSettings(Model):
     default_fwd: Literal["accept", "drop"] = F(
         "accept", label="Транзитные (forward)", tab="main", labels={"accept": "Не трогать", "drop": "Запрещены"},
         adv=True, help="Транзит нужен Docker, Kubernetes, VPN-серверу. «Запрещены» — только для обычного сервера")
+    docker_ports: Literal["open", "rules"] = F(
+        "open", label="Опубликованные порты Docker", tab="main", adv=True,
+        labels={"open": "Доступны всем — как их опубликовал Docker", "rules": "Только по правилам входящих"},
+        help="Docker перенаправляет трафик к контейнерам мимо обычных правил входящих: порт, опубликованный "
+             "через -p, открыт всему интернету, даже если политика «Запрещены». «Только по правилам» — порт "
+             "контейнера доступен снаружи, только если его номер разрешает правило входящих. Работает с движком "
+             "nftables")
+    docker_protect: bool = F(True, label="Защита — и для контейнеров Docker", tab="guard",
+                             help="Блокировки IP, списки угроз, запрет стран и ловушки действуют и на трафик к "
+                                  "опубликованным портам контейнеров (иначе он идёт мимо них)")
     anti_lockout: bool = F(True, label="Защита от потери доступа", tab="main",
                            help="SSH и порт панели всегда открыты, что бы ни было в правилах. Выключайте, только "
                                 "если доступ к серверу есть через консоль провайдера")
@@ -226,6 +292,9 @@ class FirewallSettings(Model):
                                  "(по журналу брандмауэра). 0 — не следить")
     portscan_ban_minutes: int = F(720, label="Блокировка за сканирование", unit="мин", ge=1, le=525600, tab="guard")
     # ---- журнал и статистика
+    watch_outbound: bool = F(True, label="Собирать исходящие соединения сервера", tab="log",
+                             help="Раз в минуту — куда подключается сервер (адрес, порт, программа): вкладка "
+                                  "«Исходящие» и составление правил для запрета исходящих по умолчанию")
     log_dropped: bool = F(True, label="Записывать отброшенные пакеты", tab="log",
                           help="Нужно для журнала, аналитики и обнаружения сканирования. Не больше заданного числа "
                                "записей в секунду")
@@ -353,6 +422,10 @@ class Fail2banSettings(Model):
     ignore_trusted: bool = F(True, label="Не банить доверенные адреса панели", tab="main",
                              help="Список «Доверенные адреса» и адреса других серверов кластера — в ignoreip")
     ignoreip: List[str] = F(factory=list, label="Не банить (дополнительно)", tab="main")
+    to_panel_bans: bool = F(False, label="Баны — в «Блокировки IP» панели", tab="main",
+                            help="Каждый бан fail2ban на тот же срок становится блокировкой панели: адрес закрывается и "
+                                 "для сайтов, и брандмауэром на всех портах, и на других серверах (если включена "
+                                 "отправка блокировок). Разбан в панели снимает и её")
     jails: List[Fail2banJail] = F(factory=list, label="Jail'ы панели", tab="jails")
     dbpurgeage_days: int = F(30, label="Хранить историю банов fail2ban", unit="дней", ge=1, le=3650, tab="history",
                              help="dbpurgeage: по умолчанию fail2ban хранит только сутки — для аналитики больше")
@@ -529,9 +602,13 @@ class IdsSettings(Model):
                                      "3": "любой"},
                              help="Событие «IDS/IPS» в каналы оповещений (не чаще раза в 5 минут на правило)")
     eve_types: List[Literal["http", "dns", "tls", "flow", "anomaly", "fileinfo", "ssh", "smtp"]] = F(
-        factory=lambda: ["http", "tls", "anomaly"], label="Дополнительные журналы EVE", tab="log",
-        help="Кроме срабатываний и статистики. Много типов — большой eve.json")
+        factory=lambda: ["tls", "dns", "anomaly"], label="Дополнительные журналы EVE", tab="log",
+        help="Кроме срабатываний и статистики. TLS, DNS и аномалии — для вкладки «Трафик»; HTTP и потоки (flow) "
+             "на нагруженном сервере дают очень большой eve.json")
     keep_days: int = F(30, label="Хранить события", unit="дней", ge=1, le=365, tab="log")
+    eve_max_mb: int = F(256, label="Размер eve.json до ротации", unit="МБ", ge=16, le=20480, tab="log",
+                        help="Панель следит за размером и ротирует файл сама, не дожидаясь суточного logrotate")
+    eve_rotate: int = F(7, label="Хранить файлов eve.json", ge=1, le=90, tab="log", adv=True)
 
     @field_validator("interface")
     @classmethod

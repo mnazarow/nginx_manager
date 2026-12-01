@@ -183,13 +183,15 @@ async def peers_test(request: Request, pid: str, user=Depends(admin)):
 
 @router.post("/peers/push")
 async def peers_push(request: Request, body: Dict[str, Any] = Body(...), user=Depends(admin)):
-    """Отправить другим серверам сейчас: {what: "bans" | "protection", peer: id (необязательно)}."""
+    """Отправить другим серверам сейчас: {what: "bans" | "protection" | "netsec" | "sites", peer: id (необязательно)}."""
     app = _nm(request)
     what = body.get("what")
     if what == "bans":
         res = await asyncio.to_thread(app.peers.push_bans)
     elif what == "protection":
         res = await asyncio.to_thread(app.peers.push_protection, body.get("peer"))
+    elif what == "netsec":
+        res = await asyncio.to_thread(app.peers.push_netsec, body.get("peer"))
     elif what == "sites":  # синхронизировать сайты заново (сброс отметки отправленной версии)
         for peer in app.panel().peers:
             app.peers._set(peer.id, sites_version=None, sites_tried_version=None, parts_version=None,
@@ -199,7 +201,7 @@ async def peers_push(request: Request, body: Dict[str, Any] = Body(...), user=De
         for k, v in parts.items():
             res.setdefault(k, {})["parts"] = v
     else:
-        raise HTTPException(400, "what: bans, protection или sites")
+        raise HTTPException(400, "what: bans, protection, netsec или sites")
     audit(request, user, "peers_push", what)
     return {"results": res}
 

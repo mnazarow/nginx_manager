@@ -32,6 +32,7 @@ _ids.LOG_DIR = _SYS / "suricata-log"
 _ids.PIDFILE = _SYS / "suricata.pid"
 _ids.SOCKET = _SYS / "suricata-command.socket"
 _ids.BUILTIN_RULE_DIRS = [str(_SYS / "suricata-rules")]
+_ids.LOGROTATE = _SYS / "logrotate.d" / "nginx-manager-suricata"
 
 # действия с системой (ядро, службы, пакеты, сеть) в тестах не выполняются: на машине разработчика или стенде
 # работают настоящие брандмауэр, fail2ban и Suricata; сценарии применения проверяются отдельными тестами с подменами

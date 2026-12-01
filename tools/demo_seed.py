@@ -378,6 +378,61 @@ def netsec_history(db_path: str, days: int, rules_db: str = ""):
         db.executemany("INSERT OR REPLACE INTO ids_perf(ts, pkts, kdrops, bytes, alerts, flows, invalid, blocked, memuse, "
                        "uptime) VALUES(?,?,?,?,?,?,?,?,?,?)", perf)
     print(f"IDS/IPS: {len(alerts)} срабатываний")
+    traffic_history(db, rnd, start, now, actors)
+
+
+def traffic_history(db, rnd, start, now, actors):
+    """Трафик IDS (JA3, SNI, DNS сервера, NXDOMAIN, аномалии) и исходящие соединения сервера — по часам."""
+    ja3 = [("cd08e31494f9531f560d64c695473da9", "Chrome", "shop.example.com", 40), ("b32309a26951912be7dba376398abc3b",
+            "Firefox", "shop.example.com", 18), ("456523fc94726331a4d5a2e1d40b2cd7", "curl", "", 6),
+           ("e7d705a3286e19ea42f587b344ee6865", "python-requests", "api.example.com", 4),
+           ("3b5074b1b5d032e5620f69f9f700ff0e", "Go-http-client (сканер)", "", 3)]
+    sni = [("shop.example.com", 55), ("api.example.com", 22), ("blog.example.com", 9), ("(без SNI)", 5),
+           ("admin.example.org", 1), ("localhost", 1)]
+    dns = [("deb.debian.org", 4, "AAAA"), ("security.debian.org", 3, "A"), ("api.letsencrypt.org", 1, "A"),
+           ("acme-v02.api.letsencrypt.org", 1, "A"), ("rules.emergingthreats.net", 1, "A"), ("api.telegram.org", 2, "A"),
+           ("ntp.ubuntu.com", 1, "A"), ("objects.githubusercontent.com", 1, "AAAA")]
+    out = [("151.101.130.132", 443, "tcp", "apt", "US", 4), ("172.65.32.248", 443, "tcp", "python3", "US", 2),
+           ("149.154.167.220", 443, "tcp", "python3", "GB", 3), ("185.125.190.58", 123, "udp", "chronyd", "GB", 1),
+           ("140.82.121.4", 443, "tcp", "git", "DE", 1), ("1.1.1.1", 53, "udp", "systemd-resolve", "AU", 6),
+           ("87.250.250.242", 25, "tcp", "postfix", "RU", 1)]
+    rows, orow = [], []
+    for t in range(start // 3600 * 3600, now, 3600):
+        lt = time.localtime(t)
+        wave = 1.0 + 0.6 * math.sin((lt.tm_hour - 6) / 24 * 2 * math.pi)
+        for h, title, s, w in ja3:
+            n = int(w * wave * rnd.uniform(.6, 1.4))
+            if n:
+                rows.append((t, "ja3", h, n, json.dumps({"sni": s, "string": title, "src": actors[rnd.randrange(len(actors))][0]})))
+        for name, w in sni:
+            n = int(w * wave * rnd.uniform(.6, 1.4))
+            if n:
+                rows.append((t, "sni", name, n, "{}"))
+        for name, w, rr in dns:
+            n = int(w * rnd.uniform(.5, 2))
+            if n:
+                rows.append((t, "dns", name, n, json.dumps({"rrtype": rr})))
+        if rnd.random() < .15:
+            rows.append((t, "nxdomain", rnd.choice(["wpad.example.lan", "api.example.local", "graph.example.invalid"]), 1, "{}"))
+        if rnd.random() < .3:
+            rows.append((t, "anomaly", rnd.choice(["stream.pkt_invalid_ack", "ipv4.trunc_pkt", "tcp.invalid_optlen",
+                                                   "http.request_header_invalid"]), rnd.randint(1, 6),
+                         json.dumps({"type": "decode"})))
+        for dst, port, proto, proc, cc, w in out:
+            n = int(w * rnd.uniform(.3, 1.8))
+            if n:
+                orow.append((t, dst, port, proto, proc, n, cc))
+        if t > now - 2 * 86400 and rnd.random() < .02:
+            orow.append((t, "45.155.205.17", 4444, "tcp", "php-fpm", 1, "NL"))  # «новый адресат» для вкладки
+    # домен, похожий на сгенерированный (для карточки DGA), — однажды за последние сутки
+    rows.append((now // 3600 * 3600 - 7200, "dns", "kq7vz3x9m2pl4r8t.net", 3, json.dumps({"rrtype": "A"})))
+    rows.append((now // 3600 * 3600 - 7200, "nxdomain", "kq7vz3x9m2pl4r8t.net", 3, "{}"))
+    with db:
+        db.executemany("INSERT INTO ids_traffic(ts, kind, key, n, extra) VALUES(?,?,?,?,?) ON CONFLICT(ts, kind, key) "
+                       "DO UPDATE SET n=n+excluded.n", rows)
+        db.executemany("INSERT INTO fw_out_hour(ts, dst, dport, proto, process, n, country) VALUES(?,?,?,?,?,?,?) "
+                       "ON CONFLICT(ts, dst, dport, proto, process) DO UPDATE SET n=n+excluded.n", orow)
+    print(f"Трафик IDS: {len(rows)} строк, исходящие: {len(orow)} строк")
 
 
 if __name__ == "__main__":

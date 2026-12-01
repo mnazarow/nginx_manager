@@ -164,6 +164,47 @@ class PeerSync:
                 res[peer.id] = {"ok": False, "error": msg}
         return res
 
+    def netsec_bundle(self) -> Dict[str, Any]:
+        """Переносимые настройки брандмауэра, fail2ban и IDS/IPS (зависящие от сервера получатель оставит свои)."""
+        from ..netsec import ids as I
+        local = I.local_rules_path()
+        return {"firewall": self.app.firewall.settings().model_dump(), "fail2ban": self.app.fail2ban.settings().model_dump(),
+                "ids": self.app.ids.settings().model_dump(),
+                "local_rules": local.read_text() if local.exists() else ""}
+
+    def push_netsec(self, only: Optional[str] = None) -> Dict[str, Any]:
+        """Отправить сетевую защиту. Брандмауэр получатель применяет с подтверждением; подтверждаем вторым запросом —
+        он сам доказывает, что после новых правил панель получателя доступна. Нет ответа — правила там откатятся."""
+        data = self.netsec_bundle()
+        verify = self.app.panel().peers_verify_tls
+        res: Dict[str, Any] = {}
+        for peer in self.peers():
+            if only and peer.id != only or not only and not getattr(peer, "netsec", False):
+                continue
+            try:
+                code, d = call(peer, "POST", "/sync/netsec", {"origin": self.origin(), **data}, verify, timeout=180)
+                if code != 200:
+                    raise ValueError(_err(code, d))
+                d = d or {}
+                fw = d.get("firewall") or {}
+                if fw.get("pending"):
+                    time.sleep(2)
+                    c2, d2 = call(peer, "POST", "/sync/netsec/confirm", {"origin": self.origin()}, verify, timeout=30)
+                    if c2 != 200:
+                        raise ValueError("правила брандмауэра применены, но сервер не ответил на подтверждение — они "
+                                         f"откатятся сами: {_err(c2, d2)}")
+                    fw["confirmed"] = True
+                errs = [f"{k}: {v['error']}" for k, v in d.items() if isinstance(v, dict) and v.get("error")]
+                self._set(peer.id, netsec_ok=not errs, netsec_at=time.time(), netsec_error="; ".join(errs)[:300],
+                          netsec_result={k: {x: y for x, y in v.items() if x != "error"} for k, v in d.items()
+                                         if isinstance(v, dict)})
+                res[peer.id] = {"ok": not errs, **d}
+            except Exception as e:  # noqa: BLE001
+                msg = str(e)[:300]
+                self._set(peer.id, netsec_ok=False, netsec_error=msg, netsec_tried=time.time())
+                res[peer.id] = {"ok": False, "error": msg}
+        return res
+
     def transfer(self, peer, site_ids: List[int], with_certs: bool, overwrite: bool, apply: bool) -> Dict[str, Any]:
         """Отправить сайты (и их сертификаты) на сервер peer. Сертификаты запоминаются: после продления здесь они
         будут отправлены туда же автоматически."""

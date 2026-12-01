@@ -200,6 +200,12 @@ def render(app) -> str:
                  "Запросы с User-Agent проверяемых роботов: ok — с официальных адресов, fake — поддельные",
                  [({"bot": b, "result": r}, v) for (b, r), v in sorted(prot.bot_totals.items())])
 
+    # ---- сетевая защита
+    try:
+        netsec_metrics(app, o, now)
+    except Exception:  # noqa: BLE001 — остальные метрики отдаются в любом случае
+        pass
+
     # ---- оповещения, журналы, система
     firing = sum(1 for s in app.alerts.status().values() if s.get("state") == "firing")
     o.metric("nm_alerts_firing", "gauge", "Активных оповещений", [({}, firing)])
@@ -214,3 +220,67 @@ def render(app) -> str:
         if sysm.get(key) is not None:
             o.metric(name, "gauge", h, [({}, sysm[key])])
     return o.text()
+
+
+def netsec_metrics(app, o: Out, now: float) -> None:
+    """Брандмауэр, fail2ban, IDS/IPS: только из памяти и базы, без вызова nft / fail2ban-client / suricatasc."""
+    fw = getattr(app, "firewall", None)
+    if fw is not None:
+        from ..netsec.firewall import GUARD_COUNTERS, MAIN_COUNTERS
+        cfg = fw.settings()
+        names = {**{f"g:{k}": v for k, v in GUARD_COUNTERS.items()}, **{f"m:{k}": v for k, v in MAIN_COUNTERS.items()}}
+        names.update({f"m:r_{r.id}": r.name or f"Правило {r.id}" for r in cfg.rules})
+        o.metric("nm_firewall_enabled", "gauge", "Брандмауэр панели включён (1) или нет (0)",
+                 [({"engine": cfg.engine}, 1 if cfg.enabled else 0)])
+        o.metric("nm_firewall_pending_confirm", "gauge", "Применённые правила ждут подтверждения (иначе откатятся)",
+                 [({}, 1 if fw.pending else 0)])
+        cur = sorted(fw.counters_prev.items())
+        o.metric("nm_firewall_packets_total", "counter", "Пакеты по счётчикам nftables панели (сбрасываются при "
+                                                         "пересоздании таблиц)",
+                 [({"counter": k.split(":", 1)[1], "table": "guard" if k.startswith("g:") else "main",
+                    "title": names.get(k, k)}, p) for k, (p, _b) in cur])
+        o.metric("nm_firewall_bytes_total", "counter", "Байты по счётчикам nftables панели",
+                 [({"counter": k.split(":", 1)[1], "table": "guard" if k.startswith("g:") else "main"}, b)
+                  for k, (_p, b) in cur])
+        o.metric("nm_firewall_logged_drops_total", "counter", "Отброшенные пакеты из журнала ядра по причине "
+                                                              "(с запуска панели)",
+                 [({"reason": t}, v) for t, v in sorted(fw.drop_totals.items())])
+    f2b = getattr(app, "fail2ban", None)
+    if f2b is not None:
+        last = app.db.scalar("SELECT MAX(ts) FROM f2b_status") or 0
+        rows = app.db.query("SELECT jail, failed, failed_total, banned, banned_total FROM f2b_status WHERE ts=?",
+                            (last,)) if last and now - last < 900 else []
+        o.metric("nm_fail2ban_up", "gauge", "fail2ban отвечает (по последнему опросу за 15 минут)",
+                 [({}, 1 if rows else 0)])
+        o.metric("nm_fail2ban_banned", "gauge", "Сейчас забанено в jail'е", [({"jail": r["jail"]}, r["banned"])
+                                                                             for r in rows])
+        o.metric("nm_fail2ban_failed", "gauge", "Неудачных попыток в окне jail'а сейчас",
+                 [({"jail": r["jail"]}, r["failed"]) for r in rows])
+        o.metric("nm_fail2ban_bans_total", "counter", "Банов с запуска fail2ban",
+                 [({"jail": r["jail"]}, r["banned_total"]) for r in rows])
+        o.metric("nm_fail2ban_failures_total", "counter", "Неудачных попыток с запуска fail2ban",
+                 [({"jail": r["jail"]}, r["failed_total"]) for r in rows])
+    ids = getattr(app, "ids", None)
+    if ids is not None:
+        cfg = ids.settings()
+        perf = ids.perf or {}
+        up = bool(perf.get("ts")) and now - perf["ts"] < 300
+        o.metric("nm_ids_enabled", "gauge", "IDS/IPS включена в панели", [({"mode": cfg.mode}, 1 if cfg.enabled else 0)])
+        o.metric("nm_ids_up", "gauge", "Suricata присылает статистику (последние 5 минут)", [({}, 1 if up else 0)])
+        o.metric("nm_ids_alerts_total", "counter", "Срабатывания правил IDS/IPS с запуска панели: severity 1 — "
+                                                   "серьёзные; action blocked — заблокированы (IPS)",
+                 [({"severity": str(sv), "action": a}, v) for (sv, a), v in sorted(ids.alert_totals.items())])
+        if up:
+            o.metric("nm_ids_packets_total", "counter", "Пакетов обработано Suricata (с её запуска)",
+                     [({}, perf.get("pkts", 0))])
+            o.metric("nm_ids_kernel_drops_total", "counter", "Пакетов потеряно ядром до Suricata (не успевает)",
+                     [({}, perf.get("kdrops", 0))])
+            o.metric("nm_ids_ips_blocked_total", "counter", "Пакетов заблокировано в режиме IPS",
+                     [({}, perf.get("ips_blocked", 0))])
+            o.metric("nm_ids_memory_bytes", "gauge", "Память потоков и TCP в Suricata", [({}, perf.get("memuse", 0))])
+        rs = app.db.kv_get("ids_ruleset", {}) or {}
+        if rs.get("built"):
+            o.metric("nm_ids_rules_age_seconds", "gauge", "Секунд с последней сборки правил",
+                     [({}, round(now - rs["built"]))])
+        if rs.get("enabled") is not None:
+            o.metric("nm_ids_rules_enabled", "gauge", "Включённых правил", [({}, rs.get("enabled") or 0)])

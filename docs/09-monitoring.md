@@ -205,6 +205,18 @@ scrape_configs:
 | `nm_under_attack` | gauge | `site_id`, `site` (`*` — для всех сайтов) | 1 — включён режим «Под атакой» |
 | `nm_threat_feed_entries` | gauge | `feed`, `name` | Адресов и подсетей в подключённом списке угроз |
 | `nm_bot_requests_total` | counter | `bot`, `result` (ok, fake) | Запросы с User-Agent проверяемых роботов: с официальных адресов и поддельные |
+| `nm_firewall_enabled` | gauge | `engine` | 1 — брандмауэр панели включён ([20](20-firewall.md)) |
+| `nm_firewall_pending_confirm` | gauge | — | 1 — применённые правила ждут подтверждения (откатятся сами) |
+| `nm_firewall_packets_total`, `nm_firewall_bytes_total` | counter | `counter`, `table` (guard, main), `title` (только у пакетов) | Счётчики nftables механизмов защиты и правил панели; обнуляются при пересоздании таблиц (каждое применение) — `rate()` это учитывает |
+| `nm_firewall_logged_drops_total` | counter | `reason` (policy, ban, honey, feeds, geo, syn, docker, r_<правило>…) | Отброшенные пакеты по журналу ядра (с ограничением частоты записи) |
+| `nm_fail2ban_up` | gauge | — | 1 — fail2ban ответил в последние 15 минут ([21](21-fail2ban.md)) |
+| `nm_fail2ban_banned`, `nm_fail2ban_failed` | gauge | `jail` | Забанено сейчас и неудачных попыток в окне jail'а |
+| `nm_fail2ban_bans_total`, `nm_fail2ban_failures_total` | counter | `jail` | Банов и неудачных попыток с запуска fail2ban |
+| `nm_ids_enabled` | gauge | `mode` (ids, ips) | 1 — IDS/IPS включена ([22](22-ids.md)) |
+| `nm_ids_up` | gauge | — | 1 — Suricata присылает статистику (последние 5 минут) |
+| `nm_ids_alerts_total` | counter | `severity` (1–3), `action` (allowed, blocked) | Срабатывания правил с запуска панели |
+| `nm_ids_packets_total`, `nm_ids_kernel_drops_total`, `nm_ids_ips_blocked_total` | counter | — | Пакетов обработано, потеряно ядром до Suricata, заблокировано в IPS (с запуска Suricata) |
+| `nm_ids_memory_bytes`, `nm_ids_rules_enabled`, `nm_ids_rules_age_seconds` | gauge | — | Память потоков и TCP; включённых правил; секунд с последней сборки правил |
 | `nm_alerts_firing` | gauge | — | Сработавшие оповещения |
 | `nm_system_cpu_percent`, `nm_system_memory_percent`, `nm_system_disk_percent`, `nm_system_load1` | gauge | — | Ресурсы сервера |
 | `nm_log_lines_parsed_total`, `nm_log_parse_errors_total` | counter | — | Работа сборщика статистики |
@@ -234,7 +246,16 @@ nm_backend_up{backup="0"} == 0
 
 # отражённые атаки в секунду по механизмам защиты
 sum by (kind) (rate(nm_attacks_total{action="blocked"}[5m]))
+
+# брандмауэр: отброшено пакетов в секунду по причинам
+sum by (reason) (rate(nm_firewall_logged_drops_total[5m]))
+
+# IDS/IPS: доля пакетов, потерянных до Suricata, %
+100 * rate(nm_ids_kernel_drops_total[5m]) / clamp_min(rate(nm_ids_packets_total[5m]), 1)
 ```
+
+Метрики сетевой защиты берутся из памяти и базы панели (последние замеры счётчиков nftables, опроса fail2ban и
+статистики Suricata) — запрос Prometheus не запускает `nft`, `fail2ban-client` или `suricatasc`.
 
 ### Дашборд Grafana
 
@@ -253,6 +274,7 @@ Grafana 9 и новее → «Dashboards → New → Import» → загрузи
 | Бэкенды | шкала доступности каждого сервера по активным проверкам; время ответа на проверку |
 | Безопасность | отклонённые запросы (заблокированные IP, доступ по странам); активные блокировки и подозрительные IP |
 | Защита от атак | сайтов в режиме «Под атакой» и режим для всех сайтов; отражённые атаки по механизмам (фильтр, списки угроз, свои правила, хотлинкинг, ловушки); проверка браузера (показана, решена, ошибки, пропуски) и записанное фильтром в режиме обучения |
+| Сетевая защита | брандмауэр: отброшено по причинам (стопкой) и счётчики механизмов защиты; включён ли брандмауэр и ждут ли правила подтверждения; забанено fail2ban сейчас; работает ли Suricata, доля потерянных пакетов (жёлтый от 1 %, красный от 5 %), возраст правил (жёлтый — старше трёх суток); баны fail2ban за час и неудачные попытки по jail'ам; срабатывания IDS/IPS в минуту по важности и заблокированные |
 | Сервер и nginx | соединения nginx по состояниям; CPU, память, диск (0–100 %); load average; таблица сертификатов с днями до истечения; работа сборщика статистики (строк в секунду и нераспознанных строк); версия и время работы панели, запросы и соединения по данным `stub_status` |
 
 Каждый запрос дашборда проверен на Prometheus 2.55 против работающей панели (все возвращают данные), а автотест
@@ -282,6 +304,12 @@ groups:
         expr: max by (instance, site) (nm_under_attack) == 1
       - alert: AttacksHigh
         expr: sum by (instance, site) (rate(nm_attacks_total{action="blocked"}[5m])) > 10
+        for: 5m
+      - alert: SuricataDown
+        expr: nm_ids_enabled == 1 and nm_ids_up == 0
+        for: 10m
+      - alert: FirewallUnconfirmed
+        expr: nm_firewall_pending_confirm == 1
         for: 5m
 ```
 

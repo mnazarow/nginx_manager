@@ -464,6 +464,19 @@ SCHEMA: List[str] = [
         uptime INTEGER NOT NULL DEFAULT 0
     );
     """,
+    # ---- v15: трафик IDS (JA3, SNI, DNS сервера, аномалии) и исходящие соединения сервера ---------------------
+    """
+    CREATE TABLE IF NOT EXISTS ids_traffic (
+        ts INTEGER NOT NULL, kind TEXT NOT NULL, key TEXT NOT NULL, n INTEGER NOT NULL DEFAULT 0,
+        extra TEXT NOT NULL DEFAULT '{}', PRIMARY KEY (ts, kind, key)
+    );
+    CREATE INDEX IF NOT EXISTS ids_traffic_kind ON ids_traffic(kind, ts);
+    CREATE TABLE IF NOT EXISTS fw_out_hour (
+        ts INTEGER NOT NULL, dst TEXT NOT NULL, dport INTEGER NOT NULL DEFAULT 0, proto TEXT NOT NULL DEFAULT '',
+        process TEXT NOT NULL DEFAULT '', n INTEGER NOT NULL DEFAULT 0, country TEXT NOT NULL DEFAULT '',
+        PRIMARY KEY (ts, dst, dport, proto, process)
+    );
+    """,
 ]
 
 
